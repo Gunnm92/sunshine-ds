@@ -1,0 +1,1331 @@
+From c3242ed070aeeb727a4f5a266b72db16a335bcfa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 29 Nov 2026 01:54:38 +0100
+Subject: [PATCH] feat(dualsense): son de la manette dans la session Moonlight
+ (0x5601, 0x5602)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+La DualSense virtuelle USB/IP envoie désormais au client Moonlight de la
+session ses haptiques PCM (0x5601, canal ENet 8, non fiable) et le son de
+son haut-parleur (0x5602), en plus de la destination RTP existante.
+
+Ces paquets ne partent que si le client annonce LI_CCAP_HAPTICS_PCM
+(et LI_CCAP_PS_SPEAKER_PCM avec un propriétaire lié, pour le haut-parleur)
+ainsi que les drapeaux de session ML_FF_HAPTICS_PCM et
+ML_FF_CONTROLLER_SPEAKER_PCM. Sans cela, le chemin RTP reste inchangé.
+
+- ds5_pcm_wire.h : constantes et encodeur 0x5601 (MCC ControllerHaptics.h).
+- controller_speaker_pcm.h : encodeur 0x5602 et liaison du propriétaire.
+- ds5_pcm_packetizer.h : blocs de 240 trames à partir des rappels de 1 ms ;
+  un silence de plus de 20 ms abandonne le bloc partiel et signale une
+  discontinuité.
+- thread_safe.h : try_raise, raise_latest, discard_if ; capacité de la file
+  des retours fixée à 256 (GAMEPAD_FEEDBACK_QUEUE_CAPACITY).
+- input.cpp : binding 0x55000009 consommé une fois à l'arrivée ; le
+  propriétaire est transmis à la plateforme avec l'arrivée.
+- virtualhid_input.cpp : producteur qui tient le gamepad par pointeur faible ;
+  pas de copie RTP quand LI_CCAP_HAPTICS_PCM est annoncé.
+
+Repris de Nonary/Vibepollo 1f9ea16c697b18499ae414c4e783416f9df84b46 (GPLv3)
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+---
+ src/controller_speaker_pcm.h      | 139 +++++++++++++++
+ src/ds5_pcm_packetizer.h          |  96 +++++++++++
+ src/ds5_pcm_wire.h                |  97 +++++++++++
+ src/input.cpp                     |  19 +-
+ src/platform/common.h             |  17 ++
+ src/platform/virtualhid_input.cpp | 221 +++++++++++++++++++++++-
+ src/stream.cpp                    |  52 +++++-
+ src/thread_safe.h                 |  68 +++++++-
+ tests/unit/test_ds5_pcm.cpp       | 277 ++++++++++++++++++++++++++++++
+ 9 files changed, 975 insertions(+), 11 deletions(-)
+ create mode 100644 src/controller_speaker_pcm.h
+ create mode 100644 src/ds5_pcm_packetizer.h
+ create mode 100644 src/ds5_pcm_wire.h
+ create mode 100644 tests/unit/test_ds5_pcm.cpp
+
+diff --git a/src/controller_speaker_pcm.h b/src/controller_speaker_pcm.h
+new file mode 100644
+index 0000000..9a28e07
+--- /dev/null
++++ b/src/controller_speaker_pcm.h
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Ported from Nonary/Vibepollo 1f9ea16c697b18499ae414c4e783416f9df84b46 (src/controller_speaker_pcm.h).
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <span>
++#include <utility>
++
++namespace controller_speaker_pcm {
++  // The 16-bit controller capability space is exhausted. This alias is
++  // explicitly type-scoped: 0x4000 means speaker PCM only for PlayStation
++  // controllers; the pending Steam extension uses it for Steam attributes.
++  constexpr std::uint16_t playstation_capability = 0x4000;
++  constexpr std::uint32_t session_feature = 0x08;
++  constexpr std::uint16_t packet_type = 0x5602;
++  constexpr std::uint16_t frames_per_block = 240;
++  constexpr std::size_t payload_size = 32 + frames_per_block * 4;
++
++  inline bool capable(std::uint8_t type, std::uint16_t capabilities) {
++    return type == 0x02 && (capabilities & playstation_capability) != 0;
++  }
++
++  // Only final ENet queue admission and reset share this narrow gate. Never
++  // acquire the producer slot mutex or flush the network inside enqueue().
++  class producer_epoch {
++  public:
++    explicit producer_epoch(std::uint32_t value) : generation_(value) {}
++
++    std::uint32_t load(std::memory_order order = std::memory_order_acquire) const {
++      return generation_.load(order);
++    }
++
++    void reset(std::uint32_t value) {
++      std::lock_guard lock {enqueue_gate_};
++      generation_.store(value, std::memory_order_release);
++    }
++
++    template<class Enqueue>
++    int enqueue(std::uint32_t expected, Enqueue enqueue_packet) {
++      std::lock_guard lock {enqueue_gate_};
++      if (!expected || generation_.load(std::memory_order_acquire) != expected) {
++        return 0;  // Obsolete feedback is intentionally dropped.
++      }
++      return enqueue_packet();
++    }
++
++  private:
++    std::atomic<std::uint32_t> generation_;
++    std::mutex enqueue_gate_;
++  };
++
++  template<class Enqueue>
++  int enqueue_if_current(const std::weak_ptr<producer_epoch> &epoch,
++                         std::uint32_t generation, Enqueue enqueue_packet) {
++    const auto live = epoch.lock();
++    return live ? live->enqueue(generation, enqueue_packet) : 0;
++  }
++
++  constexpr std::uint32_t binding_magic = 0x55000009;
++  constexpr std::size_t binding_size = 20;
++
++  // Validated independently before any allocation state is modified.
++  inline std::optional<std::pair<std::uint16_t, std::uint64_t>> parse_binding(std::span<const std::uint8_t> bytes) {
++    if (bytes.size() != binding_size || bytes[0] || bytes[1] || bytes[2] || bytes[3] != 16) return std::nullopt;
++    const auto read = [&](unsigned offset, unsigned count) {
++      std::uint64_t value = 0;
++      for (unsigned i = 0; i < count; ++i) value |= std::uint64_t(bytes[offset + i]) << (i * 8);
++      return value;
++    };
++    if (read(4, 4) != binding_magic || read(8, 2) >= 16 || read(10, 2) != 1 || !read(12, 8)) return std::nullopt;
++    return std::pair {std::uint16_t(read(8, 2)), read(12, 8)};
++  }
++
++  class owner_bindings {
++  public:
++    template<class Available>
++    bool bind(std::span<const std::uint8_t> bytes, Available available) {
++      const auto binding = parse_binding(bytes);
++      if (!binding || !available(binding->first)) return false;
++      pending_[binding->first] = binding->second;
++      return true;
++    }
++    std::uint64_t take(std::uint16_t slot) {
++      return slot < pending_.size() ? std::exchange(pending_[slot], 0) : 0;
++    }
++  private:
++    std::array<std::uint64_t, 16> pending_ {};
++  };
++
++  struct block {
++    std::uint64_t owner;
++    std::uint32_t generation;
++    std::uint32_t sequence;
++    std::uint64_t sample_position;
++    std::uint16_t flags;
++    std::array<std::uint8_t, frames_per_block * 4> samples;
++  };
++
++  // Includes the four-byte control header. Encryption remains in the existing
++  // session-owned encoder, exactly as for actuator PCM.
++  inline std::optional<std::array<std::uint8_t, payload_size + 4>> encode(
++    std::uint32_t session_flags,
++    unsigned control_protocol,
++    std::uint16_t controller,
++    const block &pcm,
++    const std::weak_ptr<producer_epoch> &epoch
++  ) {
++    const auto live = epoch.lock();
++    if (control_protocol != 13 || !(session_flags & session_feature) || controller >= 16 || !pcm.generation || !pcm.owner || pcm.sample_position > UINT64_MAX - frames_per_block ||
++        (pcm.flags & ~1u) || !live || live->load(std::memory_order_acquire) != pcm.generation) {
++      return std::nullopt;
++    }
++    std::array<std::uint8_t, payload_size + 4> result {};
++    const auto write = [&](std::size_t offset, std::uint64_t value, unsigned bytes) {
++      for (unsigned i = 0; i < bytes; ++i) {
++        result[offset + i] = std::uint8_t(value >> (8 * i));
++      }
++    };
++    write(0, packet_type, 2);
++    write(2, payload_size, 2);
++    result[4] = 2;
++    result[5] = 1;
++    write(6, controller, 2);
++    write(8, pcm.generation, 4);
++    write(12, pcm.sequence, 4);
++    write(16, pcm.sample_position, 8);
++    write(24, frames_per_block, 2);
++    write(26, pcm.flags, 2);
++    write(28, pcm.owner, 8);
++    std::copy(pcm.samples.begin(), pcm.samples.end(), result.begin() + 36);
++    return result;
++  }
++}  // namespace controller_speaker_pcm
+diff --git a/src/ds5_pcm_packetizer.h b/src/ds5_pcm_packetizer.h
+new file mode 100644
+index 0000000..af7b89c
+--- /dev/null
++++ b/src/ds5_pcm_packetizer.h
+@@ -0,0 +1,96 @@
++/**
++ * @file src/ds5_pcm_packetizer.h
++ * @brief Splits the 1 ms USB/IP DualSense audio blocks into the 240-frame blocks sent to Moonlight.
++ */
++#pragma once
++
++// standard includes
++#include <array>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++
++namespace ds5_pcm {
++  /// Frames per 0x5601 and 0x5602 block (5 ms at 48 kHz).
++  constexpr std::size_t frames_per_block = 240;
++
++  /// Frames per libvirtualhid callback (1 ms at 48 kHz).
++  constexpr std::size_t frames_per_input = 48;
++
++  /// Silence longer than this between callbacks starts a new block and flags a discontinuity.
++  constexpr auto max_input_gap = std::chrono::milliseconds {20};
++
++  /**
++   * @brief One completed block of both sides of the emulated DualSense audio.
++   */
++  struct block_pair_t {
++    std::array<std::int16_t, frames_per_block * 2> speaker {};  ///< Controller speaker, FL FR interleaved.
++    std::array<std::int16_t, frames_per_block * 2> haptics {};  ///< Actuators, RL RR interleaved.
++    bool discontinuity = false;  ///< Samples were dropped before this block (gap or reset).
++  };
++
++  /**
++   * @brief Accumulates 4-channel frames (FL FR RL RR) into 240-frame speaker and haptics blocks.
++   * @details Not thread-safe: the libvirtualhid USB session thread is the only caller.
++   * A gap longer than max_input_gap drops the partial block and flags the next block as a discontinuity.
++   */
++  class block_packetizer {
++  public:
++    /**
++     * @brief Feed one libvirtualhid callback.
++     * @param samples Interleaved S16 frames, 4 channels each. Trailing partial frames are ignored.
++     * @param now Arrival time of the callback.
++     * @param emit Called with each completed block, in order.
++     */
++    template<class Emit>
++    void push(std::span<const std::int16_t> samples, std::chrono::steady_clock::time_point now, Emit emit) {
++      if (last_input_ != std::chrono::steady_clock::time_point {} && now - last_input_ > max_input_gap) {
++        reset();
++      }
++      last_input_ = now;
++
++      const std::size_t frames = samples.size() / 4;
++      for (std::size_t frame = 0; frame < frames; ++frame) {
++        const auto *in = samples.data() + frame * 4;
++        block_.speaker[fill_ * 2] = in[0];
++        block_.speaker[fill_ * 2 + 1] = in[1];
++        block_.haptics[fill_ * 2] = in[2];
++        block_.haptics[fill_ * 2 + 1] = in[3];
++        if (++fill_ == frames_per_block) {
++          block_.discontinuity = pending_discontinuity_;
++          pending_discontinuity_ = false;
++          emit(static_cast<const block_pair_t &>(block_));
++          fill_ = 0;
++        }
++      }
++    }
++
++    /**
++     * @brief Drop the partial block and flag the next block as a discontinuity.
++     */
++    void reset() {
++      fill_ = 0;
++      pending_discontinuity_ = true;
++    }
++
++  private:
++    block_pair_t block_ {};
++    std::size_t fill_ = 0;
++    bool pending_discontinuity_ = true;  ///< The first block after construction is flagged.
++    std::chrono::steady_clock::time_point last_input_ {};
++  };
++
++  /**
++   * @brief Pack S16 samples little endian, as the wire format requires.
++   * @param samples Source samples in native order.
++   * @param out Destination of exactly 2 * samples.size() bytes.
++   */
++  inline void pack_s16le(std::span<const std::int16_t> samples, std::span<std::uint8_t> out) {
++    for (std::size_t i = 0; i < samples.size() && 2 * i + 1 < out.size(); ++i) {
++      const auto value = static_cast<std::uint16_t>(samples[i]);
++      out[2 * i] = static_cast<std::uint8_t>(value);
++      out[2 * i + 1] = static_cast<std::uint8_t>(value >> 8);
++    }
++  }
++}  // namespace ds5_pcm
+diff --git a/src/ds5_pcm_wire.h b/src/ds5_pcm_wire.h
+new file mode 100644
+index 0000000..5e5be59
+--- /dev/null
++++ b/src/ds5_pcm_wire.h
+@@ -0,0 +1,97 @@
++/**
++ * @file src/ds5_pcm_wire.h
++ * @brief Wire constants and the 0x5601 actuator PCM encoder shared with the Moonlight client.
++ * @details Matches Nonary/moonlight-common-c src/ControllerHaptics.h. The bundled client library does not
++ * define these names yet, so they are defined here with include guards.
++ */
++#pragma once
++
++// standard includes
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <span>
++
++#ifndef ML_HAPTICS_PACKET_TYPE
++  #define ML_HAPTICS_PACKET_TYPE 0x5601
++#endif
++#ifndef ML_HAPTICS_CHANNEL
++  #define ML_HAPTICS_CHANNEL 0x08
++#endif
++#ifndef ML_HAPTICS_HEADER_SIZE
++  #define ML_HAPTICS_HEADER_SIZE 12
++#endif
++#ifndef ML_HAPTICS_MAX_FRAMES
++  #define ML_HAPTICS_MAX_FRAMES 240
++#endif
++#ifndef ML_HAPTICS_FRAME_BYTES
++  #define ML_HAPTICS_FRAME_BYTES 4
++#endif
++#ifndef ML_HAPTICS_MAX_PAYLOAD
++  #define ML_HAPTICS_MAX_PAYLOAD (ML_HAPTICS_HEADER_SIZE + ML_HAPTICS_MAX_FRAMES * ML_HAPTICS_FRAME_BYTES)
++#endif
++#ifndef LI_CCAP_HAPTICS_PCM
++  #define LI_CCAP_HAPTICS_PCM 0x8000
++#endif
++#ifndef ML_FF_HAPTICS_PCM
++  #define ML_FF_HAPTICS_PCM 0x04
++#endif
++
++namespace ds5_pcm {
++  /// Size of the 4-byte control header v2 (type, length), both little endian.
++  constexpr std::size_t control_header_size = 4;
++
++  /// Samples of actuator PCM in one 0x5601 packet (240 frames of L/R S16LE).
++  constexpr std::size_t haptics_samples_bytes = ML_HAPTICS_MAX_FRAMES * ML_HAPTICS_FRAME_BYTES;
++
++  /// Plaintext size of a 0x5601 packet, including the control header: 4 + 972 = 976.
++  constexpr std::size_t haptics_plaintext_size = control_header_size + ML_HAPTICS_MAX_PAYLOAD;
++
++  /**
++   * @brief Build the plaintext of one 0x5601 actuator PCM packet.
++   * @details Layout (little endian): control header (type 0x5601, length 972), version 1, format 1,
++   * controller u16, sequence u32, frames u16 (240), reserved u16 (0), then 960 bytes of L/R S16LE samples.
++   *
++   * @param controller Client-relative controller index.
++   * @param sequence Per-controller packet sequence.
++   * @param samples 1 to 240 frames of left/right actuator samples, S16LE, already in wire order
++   *        (a partial last frame is ignored).
++   * @return Plaintext buffer and the number of bytes used (header + 12 + frames * 4).
++   */
++  struct haptics_plaintext_t {
++    std::array<std::uint8_t, haptics_plaintext_size> bytes {};
++    std::size_t size = 0;
++  };
++
++  inline haptics_plaintext_t encode_haptics(
++    std::uint16_t controller,
++    std::uint32_t sequence,
++    std::span<const std::uint8_t> samples
++  ) {
++    haptics_plaintext_t result;
++    auto &out = result.bytes;
++    const auto write16 = [&out](std::size_t offset, std::uint16_t value) {
++      out[offset] = static_cast<std::uint8_t>(value);
++      out[offset + 1] = static_cast<std::uint8_t>(value >> 8);
++    };
++    const auto write32 = [&](std::size_t offset, std::uint32_t value) {
++      write16(offset, static_cast<std::uint16_t>(value));
++      write16(offset + 2, static_cast<std::uint16_t>(value >> 16));
++    };
++    const std::size_t frames = std::min<std::size_t>(samples.size() / ML_HAPTICS_FRAME_BYTES, ML_HAPTICS_MAX_FRAMES);
++    const std::size_t payload = ML_HAPTICS_HEADER_SIZE + frames * ML_HAPTICS_FRAME_BYTES;
++
++    write16(0, ML_HAPTICS_PACKET_TYPE);
++    write16(2, static_cast<std::uint16_t>(payload));
++    out[4] = 1;  // version
++    out[5] = 1;  // format: 48 kHz S16LE stereo
++    write16(6, controller);
++    write32(8, sequence);
++    write16(12, static_cast<std::uint16_t>(frames));
++    write16(14, 0);  // reserved
++    std::copy_n(samples.begin(), frames * ML_HAPTICS_FRAME_BYTES, out.begin() + control_header_size + ML_HAPTICS_HEADER_SIZE);
++    result.size = control_header_size + payload;
++    return result;
++  }
++}  // namespace ds5_pcm
+diff --git a/src/input.cpp b/src/input.cpp
+index 7fc975e..ff380ab 100644
+--- a/src/input.cpp
++++ b/src/input.cpp
+@@ -31,6 +31,7 @@ extern "C" {
+ 
+ // local includes
+ #include "config.h"
++#include "controller_speaker_pcm.h"
+ #include "globals.h"
+ #include "input.h"
+ #include "logging.h"
+@@ -336,6 +337,7 @@ namespace input {
+     safe::mail_raw_t::event_t<input::touch_port_t> touch_port_event;  ///< Touch port event.
+     platf::feedback_queue_t feedback_queue;  ///< Queue used to deliver controller feedback to the platform backend.
+     std::string client_address;  ///< Moonlight client IP address of the current session; guarded by input_queue_lock.
++    controller_speaker_pcm::owner_bindings speaker_bindings;  ///< Speaker owners bound before each controller arrival; input thread only.
+ 
+     std::list<std::vector<uint8_t>> input_queue;  ///< Validated input packets waiting for processing.
+     std::mutex input_queue_lock;  ///< Input queue lock.
+@@ -445,7 +447,7 @@ namespace input {
+    */
+   void rebind_input(const std::shared_ptr<input_t> &input, const safe::mail_t &mail) {
+     input->touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+-    input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
++    input->feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback, platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY);
+ 
+     for (int client_index = 0; client_index < input->gamepads.size(); ++client_index) {
+       auto &gamepad = input->gamepads[client_index];
+@@ -1416,7 +1418,7 @@ namespace input {
+     // retained from a previous connection with another controller type, would keep the
+     // wrong profile for the whole session (e.g. an Xbox pad for a DualSense client):
+     // recreate it from the reported metadata instead of rebinding it.
+-    if (gamepad.id >= 0 && arrival && (!gamepad.arrival || gamepad.arrival->type != arrival->type || gamepad.arrival->capabilities != arrival->capabilities)) {
++    if (gamepad.id >= 0 && arrival && (!gamepad.arrival || gamepad.arrival->type != arrival->type || gamepad.arrival->capabilities != arrival->capabilities || gamepad.arrival->speaker_owner != arrival->speaker_owner)) {
+       BOOST_LOG(info) << "Recreating controller ["sv << client_index << "] from its arrival metadata"sv
+                       << (gamepad.arrival ? " (controller type changed)"sv : " (created before arrival)"sv);
+       ::input::free_gamepad(platf_input, gamepad.id);
+@@ -1469,6 +1471,8 @@ namespace input {
+       util::endian::little(packet->capabilities),
+       util::endian::little(packet->supportedButtonFlags),
+     };
++    // Single-use: the owner bound for this arrival, or 0 for a legacy client.
++    arrival.speaker_owner = input->speaker_bindings.take(packet->controllerNumber);
+     static_cast<void>(alloc_gamepad(input, packet->controllerNumber, arrival));
+   }
+ 
+@@ -1887,6 +1891,8 @@ namespace input {
+         return validate_fixed_input_packet<SS_CONTROLLER_MOTION_PACKET>(packet, declared_size);
+       case SS_CONTROLLER_BATTERY_MAGIC:
+         return validate_fixed_input_packet<SS_CONTROLLER_BATTERY_PACKET>(packet, declared_size);
++      case controller_speaker_pcm::binding_magic:
++        return packet.size() == controller_speaker_pcm::binding_size && declared_size == controller_speaker_pcm::binding_size - sizeof(header.size);
+       default:
+         return true;
+     }
+@@ -2303,6 +2309,13 @@ namespace input {
+       case SS_CONTROLLER_BATTERY_MAGIC:
+         passthrough(input, (PSS_CONTROLLER_BATTERY_PACKET) payload);
+         break;
++      case controller_speaker_pcm::binding_magic:
++        if (config::input.controller) {
++          input->speaker_bindings.bind(entry, [&](std::uint16_t slot) {
++            return slot < input->gamepads.size() && input->gamepads[slot].id < 0;
++          });
++        }
++        break;
+     }
+     return true;
+   }
+@@ -2551,7 +2564,7 @@ namespace input {
+       } else {
+         input = std::make_shared<input_t>(
+           mail->event<input::touch_port_t>(mail::touch_port),
+-          mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback)
++          mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback, platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY)
+         );
+         state.inputs.try_emplace(std::move(session_id), input);
+       }
+diff --git a/src/platform/common.h b/src/platform/common.h
+index f6a2ef2..ea92209 100644
+--- a/src/platform/common.h
++++ b/src/platform/common.h
+@@ -23,6 +23,7 @@
+   #include "src/compat/boost_process.h"
+ #endif
+ #include "src/config.h"
++#include "src/controller_speaker_pcm.h"
+ #include "src/logging.h"
+ #include "src/thread_safe.h"
+ #include "src/utility.h"
+@@ -122,6 +123,8 @@ namespace platf {
+     set_rgb_led,  ///< Set RGB LED
+     set_player_leds,  ///< Set player indicator LEDs
+     set_adaptive_triggers,  ///< Set adaptive triggers
++    haptics_pcm,  ///< Up to 5 ms of 48 kHz S16LE stereo actuator samples (0x5601)
++    speaker_pcm,  ///< 5 ms of 48 kHz S16LE controller speaker samples (0x5602)
+   };
+ 
+   /**
+@@ -231,6 +234,8 @@ namespace platf {
+ 
+     gamepad_feedback_e type;  ///< Feedback command type stored in the union payload.
+     std::uint16_t id;  ///< Controller identifier associated with this message.
++    /// Invalidated on detach, rebind or reset, including messages already popped (speaker_pcm only).
++    std::weak_ptr<controller_speaker_pcm::producer_epoch> speaker_epoch;
+ 
+     union {
+       struct {
+@@ -266,6 +271,14 @@ namespace platf {
+         std::array<uint8_t, 10> left;  ///< Left adaptive-trigger effect parameters.
+         std::array<uint8_t, 10> right;  ///< Right adaptive-trigger effect parameters.
+       } adaptive_triggers;  ///< Adaptive-trigger effect payload.
++
++      struct {
++        std::uint32_t sequence;  ///< Per-controller actuator packet sequence.
++        std::uint16_t frames;  ///< Frames used in samples (1..240); sunshine-ds sends 48 (1 ms) for latency.
++        std::array<std::uint8_t, 960> samples;  ///< Up to 240 frames of left/right actuator samples, S16LE.
++      } haptics;  ///< Actuator PCM payload (haptics_pcm).
++
++      controller_speaker_pcm::block speaker;  ///< Controller speaker block (speaker_pcm).
+     } data;  ///< Controller feedback payload for the selected feedback type.
+   };
+ 
+@@ -274,6 +287,9 @@ namespace platf {
+    */
+   using feedback_queue_t = safe::mail_raw_t::queue_t<gamepad_feedback_msg_t>;
+ 
++  /// Bound of the per-session feedback queue. PCM arrives at 200 blocks per second per controller.
++  inline constexpr std::uint32_t GAMEPAD_FEEDBACK_QUEUE_CAPACITY = 256;
++
+   namespace speaker {
+     /**
+      * @brief Enumerates supported speaker options.
+@@ -451,6 +467,7 @@ namespace platf {
+     std::uint16_t capabilities;  ///< Capability flags advertised by the controller.
+     std::uint32_t supportedButtons;  ///< Button mask supported by the connected controller.
+     std::string client_address;  ///< IP address of the Moonlight client of the session, empty when unknown.
++    std::uint64_t speaker_owner = 0;  ///< Client owner of the controller speaker (0 = none). See controller_speaker_pcm.
+   };
+ 
+   /**
+diff --git a/src/platform/virtualhid_input.cpp b/src/platform/virtualhid_input.cpp
+index ffbd96b..8a9dcd1 100644
+--- a/src/platform/virtualhid_input.cpp
++++ b/src/platform/virtualhid_input.cpp
+@@ -6,15 +6,23 @@
+ // standard includes
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <chrono>
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
++#include <exception>
+ #include <format>
++#include <fstream>
+ #include <limits>
++#include <memory>
+ #include <mutex>
+ #include <numbers>
+ #include <optional>
+ #include <random>
++#include <span>
++#include <string>
+ #include <string_view>
+ #include <utility>
+ 
+@@ -23,13 +31,20 @@
+ 
+ // local includes
+ #include "src/config.h"
++#include "src/controller_speaker_pcm.h"
+ #include "src/dualsense_settings.h"
++#include "src/ds5_pcm_packetizer.h"
++#include "src/ds5_pcm_wire.h"
+ #include "src/logging.h"
+ #include "virtualhid_input.h"
+ 
+ using namespace std::literals;
+ 
+ namespace platf::virtualhid {
++  namespace {
++    class pcm_forwarder_t;
++  }  // namespace
++
+   /**
+    * @brief Runtime state for one virtual gamepad.
+    */
+@@ -39,6 +54,7 @@ namespace platf::virtualhid {
+     feedback_queue_t feedback_queue;  ///< Feedback queue for client output events.
+     std::array<std::optional<std::uint32_t>, 2> touch_ids;  ///< Client touch IDs assigned to libvirtualhid slots.
+     std::uint8_t client_relative_index = 0;  ///< Client-relative controller index.
++    std::shared_ptr<pcm_forwarder_t> pcm;  ///< Audio forwarder of a USB/IP DualSense, null when the client negotiated no PCM.
+     bool has_last_rumble = false;  ///< Whether last rumble values are valid.
+     std::uint16_t last_low_frequency_rumble = 0;  ///< Last low-frequency rumble value.
+     std::uint16_t last_high_frequency_rumble = 0;  ///< Last high-frequency rumble value.
+@@ -258,12 +274,195 @@ namespace platf::virtualhid {
+       result.has_rgb_led = metadata.capabilities & LI_CCAP_RGB_LED;
+       result.has_battery = metadata.capabilities & LI_CCAP_BATTERY_STATE;
+       result.stable_id = gamepad_stable_id(id, profile);
+-      if (profile.gamepad_kind == lvh::GamepadProfileKind::dualsense) {
++      // Clients that negotiate actuator PCM receive it over the control channel, so the RTP duplicate is skipped.
++      if (profile.gamepad_kind == lvh::GamepadProfileKind::dualsense && !(metadata.capabilities & LI_CCAP_HAPTICS_PCM)) {
+         result.haptics_destination = dualsense::haptics_destination(metadata.client_address);
+       }
+       return result;
+     }
+ 
++    /**
++     * @brief Process-wide generation source for speaker producers; never returns zero.
++     */
++    std::uint32_t next_speaker_generation() {
++      static std::atomic<std::uint32_t> next {1};
++      const auto value = next.fetch_add(1, std::memory_order_relaxed);
++      return value != 0 ? value : next.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    /**
++     * @brief Forwards the USB/IP DualSense audio of one virtual gamepad to the Moonlight client.
++     * @details push() runs on the libvirtualhid USB session thread, once per 1 ms block, and never blocks
++     * on the network: each completed block is queued with try_raise (haptics) or raise_latest (speaker).
++     * The gamepad is held weakly, because the libvirtualhid device owns this object through its callback.
++     */
++    class pcm_forwarder_t {
++    public:
++      pcm_forwarder_t(bool haptics, bool speaker, std::uint64_t speaker_owner):
++          haptics_ {haptics},
++          speaker_ {speaker},
++          speaker_owner_ {speaker_owner},
++          speaker_epoch_ {std::make_shared<controller_speaker_pcm::producer_epoch>(next_speaker_generation())} {}
++
++      /**
++       * @brief Set where completed blocks go (feedback queue and client-relative index); null queue = drop.
++       * @details Called at creation, on session rebind and on removal. The USB session thread never holds the
++       * gamepad itself: dropping the last gamepad reference there would destroy the device from its own thread.
++       */
++      void bind(feedback_queue_t queue, std::uint16_t index) {
++        std::lock_guard lock {bind_mutex_};
++        queue_ = std::move(queue);
++        index_ = index;
++      }
++
++      /**
++       * @brief Feed one 1 ms block of 48 frames x 4 channels (FL FR RL RR), S16, from the USB session thread.
++       */
++      void push(std::span<const std::int16_t> samples) {
++        feedback_queue_t queue;
++        std::uint16_t index = 0;
++        {
++          std::lock_guard lock {bind_mutex_};
++          queue = queue_;
++          index = index_;
++        }
++        if (!queue) {
++          packetizer_.reset();
++          return;
++        }
++        const auto now = std::chrono::steady_clock::now();
++        if (haptics_) {
++          // Actuators leave every 1 ms block (48 frames) instead of every 240 frames: 4 ms less latency.
++          emit_haptics(queue, index, samples, now);
++        }
++        if (speaker_) {
++          packetizer_.push(samples, now, [&](const ds5_pcm::block_pair_t &block) {
++            emit_speaker(queue, index, block);
++          });
++        }
++      }
++
++    private:
++      /**
++       * @brief Gain of the DualSense page (LIBVIRTUALHID_DUALSENSE_SETTINGS, "gain=" line), re-read every second.
++       */
++      float haptics_gain(std::chrono::steady_clock::time_point now) {
++        if (now - gain_checked_ < 1s) {
++          return gain_;
++        }
++        gain_checked_ = now;
++        const char *path = std::getenv("LIBVIRTUALHID_DUALSENSE_SETTINGS");
++        if (!path || !*path) {
++          return gain_;
++        }
++        std::ifstream file {path};
++        std::string line;
++        while (std::getline(file, line)) {
++          if (line.rfind("gain=", 0) == 0) {
++            try {
++              const float value = std::stof(line.substr(5));
++              if (value > 0.0F && value <= 64.0F) {
++                gain_ = value;
++              }
++            } catch (const std::exception &) {
++            }
++          }
++        }
++        return gain_;
++      }
++
++      /**
++       * @brief Same shaping as the RTP sender of ds5-usbip: linear gain, soft clip above half of full scale.
++       */
++      static std::int16_t shape(std::int16_t sample, float gain) {
++        if (gain == 1.0F) {
++          return sample;
++        }
++        float x = static_cast<float>(sample) / 32768.0F * gain;
++        const float a = std::fabs(x);
++        if (a > 0.5F) {
++          const float y = 0.5F + 0.5F * std::tanh((a - 0.5F) / 0.5F);
++          x = x < 0 ? -y : y;
++        }
++        return static_cast<std::int16_t>(std::lrint(std::clamp(x, -1.0F, 32767.0F / 32768.0F) * 32768.0F));
++      }
++
++      void emit_haptics(const feedback_queue_t &queue, std::uint16_t index, std::span<const std::int16_t> samples, std::chrono::steady_clock::time_point now) {
++        const std::size_t frames = std::min<std::size_t>(samples.size() / 4, ML_HAPTICS_MAX_FRAMES);
++        if (frames == 0) {
++          return;
++        }
++        const float gain = haptics_gain(now);
++        std::array<std::int16_t, ML_HAPTICS_MAX_FRAMES * 2> actuators {};
++        for (std::size_t frame = 0; frame < frames; ++frame) {
++          actuators[frame * 2] = shape(samples[frame * 4 + 2], gain);
++          actuators[frame * 2 + 1] = shape(samples[frame * 4 + 3], gain);
++        }
++        gamepad_feedback_msg_t message {};
++        message.type = gamepad_feedback_e::haptics_pcm;
++        message.id = index;
++        message.data.haptics.sequence = haptics_sequence_++;
++        message.data.haptics.frames = static_cast<std::uint16_t>(frames);
++        ds5_pcm::pack_s16le(std::span<const std::int16_t> {actuators.data(), frames * 2}, message.data.haptics.samples);
++        // A full queue drops this controller's oldest actuator block, never another controller's feedback.
++        if (!queue->try_raise(message)) {
++          queue->discard_if([index](const gamepad_feedback_msg_t &pending) {
++            return pending.type == gamepad_feedback_e::haptics_pcm && pending.id == index;
++          });
++          queue->try_raise(message);
++        }
++      }
++
++      void emit_speaker(const feedback_queue_t &queue, std::uint16_t index, const ds5_pcm::block_pair_t &block) {
++        gamepad_feedback_msg_t message {};
++        message.type = gamepad_feedback_e::speaker_pcm;
++        message.id = index;
++        message.speaker_epoch = speaker_epoch_;
++        auto &pcm = message.data.speaker;
++        pcm.owner = speaker_owner_;
++        pcm.generation = speaker_epoch_->load(std::memory_order_acquire);
++        pcm.sequence = speaker_sequence_++;
++        pcm.sample_position = sample_position_;
++        pcm.flags = block.discontinuity ? 1 : 0;
++        ds5_pcm::pack_s16le(block.speaker, pcm.samples);
++        // Sequence and position advance even when the queue keeps no copy, so a gap is visible to the client.
++        sample_position_ += ds5_pcm::frames_per_block;
++        // At most one unsent speaker block per controller; the replacement is a sample-position gap.
++        queue->raise_latest(std::move(message), [index](const gamepad_feedback_msg_t &pending) {
++          return pending.type == gamepad_feedback_e::speaker_pcm && pending.id == index;
++        });
++      }
++
++      bool haptics_;
++      bool speaker_;
++      std::uint64_t speaker_owner_;
++      std::shared_ptr<controller_speaker_pcm::producer_epoch> speaker_epoch_;
++
++      std::mutex bind_mutex_;  ///< Guards queue_ and index_; held for a copy only.
++      feedback_queue_t queue_;
++      std::uint16_t index_ = 0;
++
++      ds5_pcm::block_packetizer packetizer_;  ///< USB session thread only.
++      std::uint32_t haptics_sequence_ = 0;
++      float gain_ = 1.0F;  ///< USB session thread only.
++      std::chrono::steady_clock::time_point gain_checked_ {};
++      std::uint32_t speaker_sequence_ = 0;
++      std::uint64_t sample_position_ = 0;
++    };
++
++    /**
++     * @brief Create the PCM forwarder a DualSense needs, or null when the client negotiated no PCM.
++     */
++    std::shared_ptr<pcm_forwarder_t> make_pcm_forwarder(const gamepad_id_t &id, const gamepad_arrival_t &metadata) {
++      const bool haptics = (metadata.capabilities & LI_CCAP_HAPTICS_PCM) != 0;
++      const bool speaker = metadata.speaker_owner != 0 && controller_speaker_pcm::capable(metadata.type, metadata.capabilities);
++      if (!haptics && !speaker) {
++        return nullptr;
++      }
++      BOOST_LOG(info) << "DualSense audio forwarding for gamepad "sv << id.globalIndex << ": haptics="sv << haptics << " speaker="sv << speaker;
++      return std::make_shared<pcm_forwarder_t>(haptics, speaker, speaker ? metadata.speaker_owner : 0);
++    }
++
+     void warn_unsupported_client_features(int global_index, const gamepad_arrival_t &metadata, const lvh::GamepadProfileSupport &support) {
+       if ((metadata.capabilities & (LI_CCAP_ACCEL | LI_CCAP_GYRO)) && !support.supports_motion) {
+         BOOST_LOG(warning) << "Gamepad "sv << global_index << " has motion sensors, but the selected virtual profile cannot expose them"sv;
+@@ -731,6 +930,15 @@ namespace platf::virtualhid {
+     lvh::CreateGamepadOptions options;
+     options.profile = profile;
+     options.metadata = gamepad_metadata(id, metadata, profile);
++    std::shared_ptr<pcm_forwarder_t> pcm;
++    if (profile.gamepad_kind == lvh::GamepadProfileKind::dualsense) {
++      pcm = make_pcm_forwarder(id, metadata);
++    }
++    if (pcm) {
++      options.metadata.audio_pcm = [pcm](std::span<const std::int16_t> samples) {
++        pcm->push(samples);
++      };
++    }
+     auto created = lvh::GamepadStateAdapter::create(*context.runtime, options);
+     if (!created) {
+       log_failure("create libvirtualhid gamepad"sv, created.status);
+@@ -746,6 +954,10 @@ namespace platf::virtualhid {
+         handle_output(gamepad, output);
+       }
+     });
++    if (pcm) {
++      pcm->bind(gamepad->feedback_queue, gamepad->client_relative_index);
++      gamepad->pcm = std::move(pcm);
++    }
+ 
+     const auto &support = gamepad->adapter->support();
+     warn_unsupported_client_features(id.globalIndex, metadata, support);
+@@ -768,6 +980,9 @@ namespace platf::virtualhid {
+     std::lock_guard lock {gamepad->feedback_mutex};
+     gamepad->feedback_queue = std::move(feedback_queue);
+     gamepad->client_relative_index = id.clientRelativeIndex;
++    if (gamepad->pcm) {
++      gamepad->pcm->bind(gamepad->feedback_queue, gamepad->client_relative_index);
++    }
+     gamepad->has_last_rumble = false;
+     gamepad->has_last_trigger_rumble = false;
+     gamepad->has_last_rgb = false;
+@@ -793,6 +1008,10 @@ namespace platf::virtualhid {
+ 
+   void free_gamepad(input_context_t &context, int nr) {
+     if (has_gamepad(context, nr)) {
++      if (context.gamepads[nr]->pcm) {
++        // Stop routing audio blocks before the device (and its USB session thread) goes away.
++        context.gamepads[nr]->pcm->bind(nullptr, 0);
++      }
+       context.gamepads[nr].reset();
+     }
+   }
+diff --git a/src/stream.cpp b/src/stream.cpp
+index dec256f..ad1252d 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -23,6 +23,7 @@
+ // local includes
+ #include "config.h"
+ #include "display_device.h"
++#include "ds5_pcm_wire.h"
+ #include "globals.h"
+ #include "input.h"
+ #include "logging.h"
+@@ -445,8 +446,14 @@ namespace stream {
+      * @param peer Remote endpoint associated with the socket.
+      * @return Network operation status.
+      */
+-    int send(const std::string_view &payload, net::peer_t peer) {
+-      if (auto packet = enet_packet_create(payload.data(), payload.size(), ENET_PACKET_FLAG_RELIABLE); enet_peer_send(peer, 0, packet)) {
++    int send(const std::string_view &payload, net::peer_t peer, bool haptics = false) {
++      // PCM (0x5601, 0x5602) is unreliable on its own channel: a late block is worth nothing.
++      const auto flags = haptics ? 0 : ENET_PACKET_FLAG_RELIABLE;
++      auto packet = enet_packet_create(payload.data(), payload.size(), flags);
++      if (!packet) {
++        return -1;
++      }
++      if (enet_peer_send(peer, haptics ? ML_HAPTICS_CHANNEL : 0, packet)) {
+         enet_packet_destroy(packet);
+ 
+         return -1;
+@@ -557,6 +564,7 @@ namespace stream {
+       std::uint32_t seq;  ///< Sequence number for the next encrypted control message.
+ 
+       platf::feedback_queue_t feedback_queue;  ///< Queue of controller feedback awaiting control-channel delivery.
++      bool pcm_negotiation_warning_logged {false};  ///< Missing ML_FF_HAPTICS_PCM already reported for this session.
+       safe::mail_raw_t::event_t<video::hdr_info_t> hdr_queue;  ///< Queue of HDR metadata awaiting control-channel delivery.
+     } control;  ///< Runtime state for the encrypted GameStream control channel.
+ 
+@@ -1135,12 +1143,45 @@ namespace stream {
+         encrypted_payload;
+ 
+       payload = encode_control(session, util::view(plaintext), encrypted_payload);
++    } else if (msg.type == platf::gamepad_feedback_e::haptics_pcm) {
++      if (!(session->config.mlFeatureFlags & ML_FF_HAPTICS_PCM)) {
++        // PCM arrives every 5 ms: report the missing negotiation once per session.
++        if (!session->control.pcm_negotiation_warning_logged) {
++          session->control.pcm_negotiation_warning_logged = true;
++          BOOST_LOG(warning) << "Dropping actuator PCM: the client session did not negotiate ML_FF_HAPTICS_PCM; mlFeatureFlags="sv << session->config.mlFeatureFlags;
++        }
++        return 0;
++      }
++      const auto frames = std::min<std::size_t>(msg.data.haptics.frames, ML_HAPTICS_MAX_FRAMES);
++      const auto plaintext = ds5_pcm::encode_haptics(msg.id, msg.data.haptics.sequence, std::span<const std::uint8_t> {msg.data.haptics.samples.data(), frames * ML_HAPTICS_FRAME_BYTES});
++      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(ds5_pcm::haptics_plaintext_size) + crypto::cipher::tag_size> encrypted_payload;
++      payload = encode_control(session, std::string_view(reinterpret_cast<const char *>(plaintext.bytes.data()), plaintext.size), encrypted_payload);
++    } else if (msg.type == platf::gamepad_feedback_e::speaker_pcm) {
++      const auto plaintext = controller_speaker_pcm::encode(session->config.mlFeatureFlags, session->config.controlProtocolType, msg.id, msg.data.speaker, msg.speaker_epoch);
++      if (!plaintext) {
++        return 0;
++      }
++      std::array<std::uint8_t, sizeof(control_encrypted_t) + crypto::cipher::round_to_pkcs7_padded(controller_speaker_pcm::payload_size + 4) + crypto::cipher::tag_size> encrypted_payload;
++      payload = encode_control(session, std::string_view(reinterpret_cast<const char *>(plaintext->data()), plaintext->size()), encrypted_payload);
+     } else {
+       BOOST_LOG(error) << "Unknown gamepad feedback message type"sv;
+       return -1;
+     }
+ 
+-    if (session->broadcast_ref->control_server.send(payload, session->control.peer)) {
++    int result;
++    if (msg.type == platf::gamepad_feedback_e::speaker_pcm) {
++      // Final epoch check and ENet admission are one step, so a reset cannot interleave.
++      result = controller_speaker_pcm::enqueue_if_current(msg.speaker_epoch, msg.data.speaker.generation, [&] {
++        return session->broadcast_ref->control_server.send(payload, session->control.peer, true);
++      });
++    } else {
++      result = session->broadcast_ref->control_server.send(payload, session->control.peer, msg.type == platf::gamepad_feedback_e::haptics_pcm);
++    }
++    if (result) {
++      if (msg.type == platf::gamepad_feedback_e::haptics_pcm || msg.type == platf::gamepad_feedback_e::speaker_pcm) {
++        // PCM is best effort and fails per block: never log per packet.
++        return -1;
++      }
+       TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session->control.peer->address.address));
+       BOOST_LOG(warning) << "Couldn't send gamepad feedback to ["sv << addr << ':' << port << ']';
+ 
+@@ -1409,7 +1450,8 @@ namespace stream {
+         break;
+       }
+ 
+-      server->iterate(5ms);
++      // 1 ms: DualSense PCM blocks (1 ms) leave as soon as they are queued (sunshine-ds).
++      server->iterate(1ms);
+     }
+ 
+     // Let all remaining connections know the server is shutting down
+@@ -2402,7 +2444,7 @@ namespace stream {
+       session->config = config;
+ 
+       session->control.connect_data = launch_session.control_connect_data;
+-      session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback);
++      session->control.feedback_queue = mail->queue<platf::gamepad_feedback_msg_t>(mail::gamepad_feedback, platf::GAMEPAD_FEEDBACK_QUEUE_CAPACITY);
+       session->control.hdr_queue = mail->event<video::hdr_info_t>(mail::hdr);
+       session->control.legacy_input_enc_iv = launch_session.iv;
+       session->control.cipher = crypto::cipher::gcm_t {
+diff --git a/src/thread_safe.h b/src/thread_safe.h
+index a2fc99e..6e5eb90 100644
+--- a/src/thread_safe.h
++++ b/src/thread_safe.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ // standard includes
++#include <algorithm>
+ #include <array>
+ #include <atomic>
+ #include <condition_variable>
+@@ -441,6 +442,69 @@ namespace safe {
+       return true;
+     }
+ 
++    /**
++     * @brief Queue a value only when there is room. Never evicts queued items.
++     *
++     * @param args Arguments forwarded to the element constructor.
++     * @return True if the item was queued, false when the queue is stopped or full.
++     */
++    template<class... Args>
++    bool try_raise(Args &&...args) {
++      std::lock_guard ul {_lock};
++
++      if (!_continue || _queue.size() >= _max_elements) {
++        return false;
++      }
++
++      _queue.emplace_back(std::forward<Args>(args)...);
++      _cv.notify_all();
++      return true;
++    }
++
++    /**
++     * @brief Replace the first pending item matching a predicate, or queue the value when none matches.
++     * @details Other producers' items keep their order. Used for snapshots whose older values may be dropped.
++     *
++     * @param value Value to queue.
++     * @param matches Predicate selecting the pending item to replace.
++     * @return True if the value was queued or replaced, false when the queue is stopped or full.
++     */
++    template<class Predicate>
++    bool raise_latest(T value, Predicate matches) {
++      std::lock_guard ul {_lock};
++
++      if (!_continue) {
++        return false;
++      }
++
++      for (auto &pending : _queue) {
++        if (matches(pending)) {
++          pending = std::move(value);
++          _cv.notify_all();
++          return true;
++        }
++      }
++
++      if (_queue.size() >= _max_elements) {
++        return false;
++      }
++
++      _queue.emplace_back(std::move(value));
++      _cv.notify_all();
++      return true;
++    }
++
++    /**
++     * @brief Remove pending items matching a predicate, leaving the others in place.
++     *
++     * @param matches Predicate selecting the items to remove.
++     */
++    template<class Predicate>
++    void discard_if(Predicate matches) {
++      std::lock_guard lg {_lock};
++      _queue.erase(std::remove_if(_queue.begin(), _queue.end(), matches), _queue.end());
++    }
++
+     /**
+      * @brief Inspect the next queued value without popping it.
+      *
+@@ -839,14 +903,14 @@ namespace safe {
+      * @return Typed queue channel associated with the supplied identifier.
+      */
+     template<class T>
+-    queue_t<T> queue(const std::string_view &id) {
++    queue_t<T> queue(const std::string_view &id, std::uint32_t max_elements = 32) {
+       std::lock_guard lg {mutex};
+ 
+       if (auto it = id_to_post.find(id); it != std::end(id_to_post)) {
+         return lock<queue_t<T>>(it->second);
+       }
+ 
+-      auto post = std::make_shared<typename queue_t<T>::element_type>(shared_from_this(), 32);
++      auto post = std::make_shared<typename queue_t<T>::element_type>(shared_from_this(), max_elements);
+       id_to_post.try_emplace(std::string {id}, post);
+ 
+       return post;
+diff --git a/tests/unit/test_ds5_pcm.cpp b/tests/unit/test_ds5_pcm.cpp
+new file mode 100644
+index 0000000..26d3f53
+--- /dev/null
++++ b/tests/unit/test_ds5_pcm.cpp
+@@ -0,0 +1,277 @@
++/**
++ * @file tests/unit/test_ds5_pcm.cpp
++ * @brief Tests for the DualSense audio wire format (0x5601, 0x5602), speaker owner bindings and the packetizer.
++ */
++
++// test includes
++#include "../tests_common.h"
++
++// standard includes
++#include <array>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <utility>
++#include <vector>
++
++// local includes
++#include <src/controller_speaker_pcm.h>
++#include <src/ds5_pcm_packetizer.h>
++#include <src/ds5_pcm_wire.h>
++
++using namespace std::chrono_literals;
++
++static_assert(ML_HAPTICS_MAX_PAYLOAD == 972, "0x5601 payload is 12-byte header plus 240 frames of 4 bytes");
++
++namespace {
++  std::uint16_t read16(const std::uint8_t *p) {
++    return static_cast<std::uint16_t>(p[0] | (p[1] << 8));
++  }
++
++  std::uint32_t read32(const std::uint8_t *p) {
++    return read16(p) | (static_cast<std::uint32_t>(read16(p + 2)) << 16);
++  }
++
++  std::uint64_t read64(const std::uint8_t *p) {
++    return read32(p) | (static_cast<std::uint64_t>(read32(p + 4)) << 32);
++  }
++
++  /**
++   * @brief Four-channel frames FL FR RL RR, where channel c of frame f holds f * 4 + c.
++   */
++  std::vector<std::int16_t> ramp(std::size_t first_frame, std::size_t frames) {
++    std::vector<std::int16_t> samples;
++    for (std::size_t frame = first_frame; frame < first_frame + frames; ++frame) {
++      for (std::size_t channel = 0; channel < 4; ++channel) {
++        samples.push_back(static_cast<std::int16_t>(frame * 4 + channel));
++      }
++    }
++    return samples;
++  }
++
++  controller_speaker_pcm::block make_block(std::uint64_t owner, std::uint32_t generation) {
++    controller_speaker_pcm::block pcm {};
++    pcm.owner = owner;
++    pcm.generation = generation;
++    pcm.sequence = 3;
++    pcm.sample_position = 480;
++    pcm.flags = 1;
++    for (std::size_t i = 0; i < pcm.samples.size(); ++i) {
++      pcm.samples[i] = static_cast<std::uint8_t>(i);
++    }
++    return pcm;
++  }
++
++  /**
++   * @brief Build a 20-byte binding: BE32 size 16, LE32 magic, LE16 slot, LE16 version 1, LE64 owner.
++   */
++  std::vector<std::uint8_t> binding_bytes(std::uint16_t slot, std::uint64_t owner, std::uint8_t size_low = 16, std::uint32_t magic = controller_speaker_pcm::binding_magic, std::uint16_t version = 1) {
++    std::vector<std::uint8_t> bytes {0, 0, 0, size_low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++    for (unsigned i = 0; i < 4; ++i) bytes[4 + i] = static_cast<std::uint8_t>(magic >> (8 * i));
++    bytes[8] = static_cast<std::uint8_t>(slot);
++    bytes[9] = static_cast<std::uint8_t>(slot >> 8);
++    bytes[10] = static_cast<std::uint8_t>(version);
++    bytes[11] = static_cast<std::uint8_t>(version >> 8);
++    for (unsigned i = 0; i < 8; ++i) bytes[12 + i] = static_cast<std::uint8_t>(owner >> (8 * i));
++    return bytes;
++  }
++}  // namespace
++
++TEST(Ds5PcmTest, HapticsPacketLayout) {
++  std::array<std::uint8_t, ds5_pcm::haptics_samples_bytes> samples {};
++  for (std::size_t i = 0; i < samples.size(); ++i) {
++    samples[i] = static_cast<std::uint8_t>(i);
++  }
++
++  const auto encoded = ds5_pcm::encode_haptics(3, 0x01020304, samples);
++  const auto &packet = encoded.bytes;
++
++  ASSERT_EQ(encoded.size, 4u + 972u);
++  EXPECT_EQ(read16(&packet[0]), 0x5601);
++  EXPECT_EQ(read16(&packet[2]), 972);
++  EXPECT_EQ(packet[4], 1);  // version
++  EXPECT_EQ(packet[5], 1);  // format 48 kHz S16LE stereo
++  EXPECT_EQ(read16(&packet[6]), 3);  // controller
++  EXPECT_EQ(read32(&packet[8]), 0x01020304u);  // sequence
++  EXPECT_EQ(read16(&packet[12]), 240);  // frames
++  EXPECT_EQ(read16(&packet[14]), 0);  // reserved
++  EXPECT_EQ(packet[16], samples[0]);
++  EXPECT_EQ(packet[16 + 5], samples[5]);
++  EXPECT_EQ(packet[encoded.size - 1], samples.back());
++}
++
++TEST(Ds5PcmTest, HapticsPacketOneMillisecond) {
++  std::array<std::uint8_t, 48 * 4> samples {};
++  samples.back() = 0x7f;
++
++  const auto encoded = ds5_pcm::encode_haptics(0, 9, samples);
++
++  // 4-byte control header, 12-byte haptics header, 48 frames of 4 bytes: what Nonary's client validates.
++  ASSERT_EQ(encoded.size, 4u + 12u + 192u);
++  EXPECT_EQ(read16(&encoded.bytes[2]), 12 + 192);
++  EXPECT_EQ(read16(&encoded.bytes[12]), 48);
++  EXPECT_EQ(encoded.bytes[encoded.size - 1], 0x7f);
++}
++
++TEST(Ds5PcmTest, SpeakerPacketLayout) {
++  auto epoch = std::make_shared<controller_speaker_pcm::producer_epoch>(7);
++  const auto pcm = make_block(5, 7);
++
++  const auto packet = controller_speaker_pcm::encode(0x08, 13, 2, pcm, epoch);
++
++  ASSERT_TRUE(packet.has_value());
++  ASSERT_EQ(packet->size(), 996u);
++  EXPECT_EQ(read16(&(*packet)[0]), 0x5602);
++  EXPECT_EQ(read16(&(*packet)[2]), 992);
++  EXPECT_EQ((*packet)[4], 2);  // version
++  EXPECT_EQ((*packet)[5], 1);  // format
++  EXPECT_EQ(read16(&(*packet)[6]), 2);  // controller
++  EXPECT_EQ(read32(&(*packet)[8]), 7u);  // generation
++  EXPECT_EQ(read32(&(*packet)[12]), 3u);  // sequence
++  EXPECT_EQ(read64(&(*packet)[16]), 480u);  // sample position
++  EXPECT_EQ(read16(&(*packet)[24]), 240);  // frames
++  EXPECT_EQ(read16(&(*packet)[26]), 1);  // flags: discontinuity
++  EXPECT_EQ(read64(&(*packet)[28]), 5u);  // owner
++  EXPECT_EQ((*packet)[36], pcm.samples[0]);
++  EXPECT_EQ(packet->back(), pcm.samples.back());
++}
++
++TEST(Ds5PcmTest, SpeakerRefusesInvalidState) {
++  auto epoch = std::make_shared<controller_speaker_pcm::producer_epoch>(7);
++  const auto good = make_block(5, 7);
++
++  EXPECT_TRUE(controller_speaker_pcm::encode(0x08, 13, 2, good, epoch).has_value());
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x04, 13, 2, good, epoch).has_value());  // no speaker feature
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x08, 12, 2, good, epoch).has_value());  // control protocol
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x08, 13, 16, good, epoch).has_value());  // controller index
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x08, 13, 2, make_block(0, 7), epoch).has_value());  // no owner
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x08, 13, 2, make_block(5, 0), epoch).has_value());  // no generation
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x08, 13, 2, make_block(5, 8), epoch).has_value());  // stale generation
++  auto bad_flags = good;
++  bad_flags.flags = 2;
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x08, 13, 2, bad_flags, epoch).has_value());
++  auto overflow = good;
++  overflow.sample_position = UINT64_MAX - 100;
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x08, 13, 2, overflow, epoch).has_value());
++
++  std::weak_ptr<controller_speaker_pcm::producer_epoch> expired;
++  {
++    auto gone = std::make_shared<controller_speaker_pcm::producer_epoch>(7);
++    expired = gone;
++  }
++  EXPECT_FALSE(controller_speaker_pcm::encode(0x08, 13, 2, good, expired).has_value());
++}
++
++TEST(Ds5PcmTest, SpeakerCapabilityIsPlayStationScoped) {
++  EXPECT_TRUE(controller_speaker_pcm::capable(2, 0x4000));
++  EXPECT_FALSE(controller_speaker_pcm::capable(4, 0x4000));  // Steam: same bit, other meaning
++  EXPECT_FALSE(controller_speaker_pcm::capable(2, 0));
++}
++
++TEST(Ds5PcmTest, ParseBindingAcceptsOnlyTheExactLayout) {
++  const auto valid = binding_bytes(2, 42);
++  const auto parsed = controller_speaker_pcm::parse_binding(valid);
++  ASSERT_TRUE(parsed.has_value());
++  EXPECT_EQ(parsed->first, 2);
++  EXPECT_EQ(parsed->second, 42u);
++
++  EXPECT_FALSE(controller_speaker_pcm::parse_binding(std::vector<std::uint8_t>(19, 0)).has_value());  // size
++  EXPECT_FALSE(controller_speaker_pcm::parse_binding(binding_bytes(2, 42, 15)).has_value());  // BE size field
++  EXPECT_FALSE(controller_speaker_pcm::parse_binding(binding_bytes(2, 42, 16, 0x55000008)).has_value());  // magic
++  EXPECT_FALSE(controller_speaker_pcm::parse_binding(binding_bytes(16, 42)).has_value());  // slot out of range
++  EXPECT_FALSE(controller_speaker_pcm::parse_binding(binding_bytes(2, 42, 16, controller_speaker_pcm::binding_magic, 2)).has_value());  // version
++  EXPECT_FALSE(controller_speaker_pcm::parse_binding(binding_bytes(2, 0)).has_value());  // zero owner
++}
++
++TEST(Ds5PcmTest, OwnerBindingIsSingleUseAndSlotScoped) {
++  controller_speaker_pcm::owner_bindings bindings;
++  const auto available = [](std::uint16_t slot) {
++    return slot == 1;
++  };
++
++  EXPECT_TRUE(bindings.bind(binding_bytes(1, 9), available));
++  EXPECT_FALSE(bindings.bind(binding_bytes(2, 9), available));  // slot not available
++  EXPECT_EQ(bindings.take(1), 9u);
++  EXPECT_EQ(bindings.take(1), 0u);  // consumed once
++  EXPECT_EQ(bindings.take(2), 0u);
++  EXPECT_EQ(bindings.take(16), 0u);  // out of range
++}
++
++TEST(Ds5PcmTest, PacketizerEmitsOnly240FrameBlocks) {
++  ds5_pcm::block_packetizer packetizer;
++  std::vector<ds5_pcm::block_pair_t> blocks;
++  const auto emit = [&](const ds5_pcm::block_pair_t &block) {
++    blocks.push_back(block);
++  };
++  const auto t0 = std::chrono::steady_clock::now();
++
++  for (std::size_t i = 0; i < 4; ++i) {
++    packetizer.push(ramp(i * 48, 48), t0 + std::chrono::milliseconds {i}, emit);
++  }
++  EXPECT_TRUE(blocks.empty());  // 192 frames: not yet 240
++
++  packetizer.push(ramp(192, 48), t0 + 4ms, emit);
++  ASSERT_EQ(blocks.size(), 1u);
++  const auto &block = blocks.front();
++  EXPECT_TRUE(block.discontinuity);  // first block after construction
++  EXPECT_EQ(block.speaker[0], 0);  // FL of frame 0
++  EXPECT_EQ(block.speaker[1], 1);  // FR of frame 0
++  EXPECT_EQ(block.speaker[2 * 239], 956);  // FL of frame 239
++  EXPECT_EQ(block.speaker[2 * 239 + 1], 957);
++  EXPECT_EQ(block.haptics[0], 2);  // RL of frame 0
++  EXPECT_EQ(block.haptics[1], 3);  // RR of frame 0
++  EXPECT_EQ(block.haptics[2 * 239 + 1], 959);
++}
++
++TEST(Ds5PcmTest, PacketizerDropsPartialBlockAfterGap) {
++  ds5_pcm::block_packetizer packetizer;
++  std::vector<ds5_pcm::block_pair_t> blocks;
++  const auto emit = [&](const ds5_pcm::block_pair_t &block) {
++    blocks.push_back(block);
++  };
++  const auto t0 = std::chrono::steady_clock::now();
++
++  packetizer.push(ramp(0, 48), t0, emit);
++  packetizer.push(ramp(48, 48), t0 + 1ms, emit);
++  // 25 ms of silence: the 96 buffered frames are dropped, not sent as one block.
++  for (std::size_t i = 0; i < 5; ++i) {
++    packetizer.push(ramp(1000 + i * 48, 48), t0 + 26ms + std::chrono::milliseconds {i}, emit);
++  }
++  ASSERT_EQ(blocks.size(), 1u);
++  EXPECT_EQ(blocks.front().speaker[0], 4000);  // starts at frame 1000, not frame 0
++  EXPECT_TRUE(blocks.front().discontinuity);
++
++  // The following block is contiguous: no discontinuity.
++  for (std::size_t i = 0; i < 5; ++i) {
++    packetizer.push(ramp(1240 + i * 48, 48), t0 + 31ms + std::chrono::milliseconds {i}, emit);
++  }
++  ASSERT_EQ(blocks.size(), 2u);
++  EXPECT_FALSE(blocks.back().discontinuity);
++}
++
++TEST(Ds5PcmTest, PacketizerToleratesGapsWithin20Ms) {
++  ds5_pcm::block_packetizer packetizer;
++  std::vector<ds5_pcm::block_pair_t> blocks;
++  const auto emit = [&](const ds5_pcm::block_pair_t &block) {
++    blocks.push_back(block);
++  };
++  const auto t0 = std::chrono::steady_clock::now();
++
++  for (std::size_t i = 0; i < 5; ++i) {
++    packetizer.push(ramp(i * 48, 48), t0 + std::chrono::milliseconds {i * 15}, emit);  // 15 ms spacing
++  }
++  ASSERT_EQ(blocks.size(), 1u);
++  EXPECT_EQ(blocks.front().speaker[2 * 239], 956);  // all 240 frames kept
++}
++
++TEST(Ds5PcmTest, PackS16LeWritesLittleEndian) {
++  const std::array<std::int16_t, 2> samples {-2, 0x1234};
++  std::array<std::uint8_t, 4> out {};
++  ds5_pcm::pack_s16le(samples, out);
++  EXPECT_EQ(out[0], 0xFE);
++  EXPECT_EQ(out[1], 0xFF);
++  EXPECT_EQ(out[2], 0x34);
++  EXPECT_EQ(out[3], 0x12);
++}
+-- 
+2.43.0
+

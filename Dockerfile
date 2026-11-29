@@ -28,7 +28,7 @@ ARG SUNSHINE_TAG=""
 ARG DS5_USBIP_REF=main
 ARG LVH_COMMIT=""
 ARG REQUIRE_USBIP=1
-ARG SUNSHINE_TEST_FILTER="DualsenseSettingsTest.*:InputGamepadSessionTest.*:NetworkClassificationTest.*"
+ARG SUNSHINE_TEST_FILTER="DualsenseSettingsTest.*:InputGamepadSessionTest.*:NetworkClassificationTest.*:Ds5PcmTest.*"
 
 # ── Base commune : toolchain + DisableSandboxNetwork (sans lui, pacman refuse
 # les hooks dans une étape de build — voir SteamBox/Dockerfile.prebuilt).
