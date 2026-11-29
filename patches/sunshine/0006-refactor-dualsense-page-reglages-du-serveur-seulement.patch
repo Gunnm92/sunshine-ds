@@ -1,0 +1,430 @@
+From: Gunnm92 <gunnm44@gmail.com>
+Subject: [PATCH] refactor(dualsense): la page DualSense ne garde que les réglages du serveur
+
+Le gain des haptiques est un réglage de la manette, donc du client : il
+est retiré de la page DualSense, de l'API /api/dualsense, du fichier de
+réglages et du transfert Moonlight (les blocs partent tels que la manette
+virtuelle les reçoit). En voie RTP, le gain reste celui du client
+(ds5-usbip-client). La page garde l'état, l'emplacement vhci, la
+destination et le nombre de canaux.
+
+diff --git a/src/confighttp.cpp b/src/confighttp.cpp
+index 4e0b938..a553c45 100644
+--- a/src/confighttp.cpp
++++ b/src/confighttp.cpp
+@@ -2296,11 +2296,11 @@ namespace confighttp {
+   }
+ 
+   /**
+-   * @brief Save the DualSense haptics settings (gain and channel count) to the settings file.
++   * @brief Save the DualSense server settings (channel count) to the settings file.
+    * @param response HTTP response used for authentication, CSRF, validation and output.
+-   * @param request HTTP request carrying the JSON body {"gain": F, "channels": 2|4}.
++   * @param request HTTP request carrying the JSON body {"channels": 2|4}.
+    *
+-   * @api_examples{/api/dualsense|:| POST|:| {"gain":1.5,"channels":4}}
++   * @api_examples{/api/dualsense|:| POST|:| {"channels":4}}
+    */
+   void saveDualsense(const resp_https_t &response, const req_https_t &request) {
+     if (!check_content_type(response, request, "application/json")) {
+diff --git a/src/dualsense_settings.cpp b/src/dualsense_settings.cpp
+index 797d9ce..a630feb 100644
+--- a/src/dualsense_settings.cpp
++++ b/src/dualsense_settings.cpp
+@@ -36,21 +36,14 @@ namespace dualsense {
+     constexpr auto haptics_rtp_env = "LIBVIRTUALHID_DUALSENSE_HAPTICS_RTP"sv;  ///< Explicit destination, read by the driver.
+     constexpr auto haptics_port_env = "LIBVIRTUALHID_DUALSENSE_HAPTICS_PORT"sv;  ///< UDP port of the client.
+     constexpr std::uint16_t haptics_default_port = 46100;  ///< UDP port of the client by default.
+-    constexpr double gain_default = 1.0;  ///< Gain used when the settings file has none.
+-    constexpr double gain_max = 64.0;  ///< Upper bound of the driver gain (exclusive lower bound 0).
+ 
+     /**
+-     * @brief Haptics settings: gain (0 < gain <= 64) and channel count (2 or 4).
++     * @brief Server-side DualSense settings: channel count (2 or 4).
+      */
+     struct settings_t {
+-      double gain {gain_default};  ///< Haptics gain.
+       int channels {2};  ///< 2 = haptics only, 4 = speaker + haptics.
+     };
+ 
+-    bool valid_gain(double gain) {
+-      return gain > 0.0 && gain <= gain_max;
+-    }
+-
+     bool valid_channels(std::int64_t channels) {
+       return channels == 2 || channels == 4;
+     }
+@@ -141,11 +134,7 @@ namespace dualsense {
+         const auto key = trim(line.substr(0, eq));
+         const auto value = trim(line.substr(eq + 1));
+ 
+-        if (key == "gain"sv) {
+-          if (const auto gain = parse_number<double>(value); gain && valid_gain(*gain)) {
+-            settings.gain = *gain;
+-          }
+-        } else if (key == "channels"sv) {
++        if (key == "channels"sv) {
+           if (const auto channels = parse_number<int>(value); channels && valid_channels(*channels)) {
+             settings.channels = *channels;
+           }
+@@ -160,11 +149,8 @@ namespace dualsense {
+     std::string render_settings(const settings_t &settings) {
+       return std::format(
+         "# Sunshine DualSense haptics settings (Web UI page DualSense).\n"
+-        "# gain: haptics gain, reloaded by the driver every second (0 < gain <= 64).\n"
+         "# channels: 2 = haptics only, 4 = speaker + haptics, applied at the next connection.\n"
+-        "gain={}\n"
+         "channels={}\n",
+-        settings.gain,
+         settings.channels
+       );
+     }
+@@ -218,15 +204,11 @@ namespace dualsense {
+         return std::unexpected {"Invalid JSON body"s};
+       }
+ 
+-      const auto gain_it = request.find("gain");
+-      if (gain_it == request.end() || !gain_it->is_number() || !valid_gain(gain_it->get<double>())) {
+-        return std::unexpected {"gain must be a number greater than 0 and at most 64"s};
+-      }
+       const auto channels_it = request.find("channels");
+       if (channels_it == request.end() || !channels_it->is_number_integer() || !valid_channels(channels_it->get<std::int64_t>())) {
+         return std::unexpected {"channels must be 2 or 4"s};
+       }
+-      return settings_t {gain_it->get<double>(), static_cast<int>(channels_it->get<std::int64_t>())};
++      return settings_t {static_cast<int>(channels_it->get<std::int64_t>())};
+     }
+   }  // namespace
+ 
+@@ -266,7 +248,7 @@ namespace dualsense {
+     const auto settings = read_settings();
+ 
+     nlohmann::json state;
+-    state["settings"] = {{"gain", settings.gain}, {"channels", settings.channels}};
++    state["settings"] = {{"channels", settings.channels}};
+     state["status"] = read_status();
+     return state;
+   }
+@@ -290,8 +272,8 @@ namespace dualsense {
+       return std::unexpected {written.error()};
+     }
+ 
+-    BOOST_LOG(info) << "DualSense settings saved: gain="sv << settings->gain << " channels="sv << settings->channels;
+-    return nlohmann::json {{"gain", settings->gain}, {"channels", settings->channels}};
++    BOOST_LOG(info) << "DualSense settings saved: channels="sv << settings->channels;
++    return nlohmann::json {{"channels", settings->channels}};
+   }
+ 
+ }  // namespace dualsense
+diff --git a/src/dualsense_settings.h b/src/dualsense_settings.h
+index c913c1a..db461d5 100644
+--- a/src/dualsense_settings.h
++++ b/src/dualsense_settings.h
+@@ -37,14 +37,14 @@ namespace dualsense {
+   /**
+    * @brief Current settings (file or defaults) and the driver status (file or detached).
+    *
+-   * @return {"settings": {"gain": F, "channels": 2|4}, "status": <status file content or {"attached": false}>}
++   * @return {"settings": {"channels": 2|4}, "status": <status file content or {"attached": false}>}
+    */
+   nlohmann::json get_state();
+ 
+   /**
+    * @brief Validate a settings request and rewrite the settings file atomically.
+    *
+-   * @param body JSON body: {"gain": F, "channels": 2|4}.
++   * @param body JSON body: {"channels": 2|4}.
+    * @return The saved settings, or a client-facing message when the request is refused or the file cannot be written.
+    */
+   std::expected<nlohmann::json, std::string> save_settings(const std::string &body);
+diff --git a/src/platform/virtualhid_input.cpp b/src/platform/virtualhid_input.cpp
+index 8a9dcd1..510aef7 100644
+--- a/src/platform/virtualhid_input.cpp
++++ b/src/platform/virtualhid_input.cpp
+@@ -14,7 +14,6 @@
+ #include <cstdlib>
+ #include <exception>
+ #include <format>
+-#include <fstream>
+ #include <limits>
+ #include <memory>
+ #include <mutex>
+@@ -333,7 +332,7 @@ namespace platf::virtualhid {
+         const auto now = std::chrono::steady_clock::now();
+         if (haptics_) {
+           // Actuators leave every 1 ms block (48 frames) instead of every 240 frames: 4 ms less latency.
+-          emit_haptics(queue, index, samples, now);
++          emit_haptics(queue, index, samples);
+         }
+         if (speaker_) {
+           packetizer_.push(samples, now, [&](const ds5_pcm::block_pair_t &block) {
+@@ -343,60 +342,15 @@ namespace platf::virtualhid {
+       }
+ 
+     private:
+-      /**
+-       * @brief Gain of the DualSense page (LIBVIRTUALHID_DUALSENSE_SETTINGS, "gain=" line), re-read every second.
+-       */
+-      float haptics_gain(std::chrono::steady_clock::time_point now) {
+-        if (now - gain_checked_ < 1s) {
+-          return gain_;
+-        }
+-        gain_checked_ = now;
+-        const char *path = std::getenv("LIBVIRTUALHID_DUALSENSE_SETTINGS");
+-        if (!path || !*path) {
+-          return gain_;
+-        }
+-        std::ifstream file {path};
+-        std::string line;
+-        while (std::getline(file, line)) {
+-          if (line.rfind("gain=", 0) == 0) {
+-            try {
+-              const float value = std::stof(line.substr(5));
+-              if (value > 0.0F && value <= 64.0F) {
+-                gain_ = value;
+-              }
+-            } catch (const std::exception &) {
+-            }
+-          }
+-        }
+-        return gain_;
+-      }
+-
+-      /**
+-       * @brief Same shaping as the RTP sender of ds5-usbip: linear gain, soft clip above half of full scale.
+-       */
+-      static std::int16_t shape(std::int16_t sample, float gain) {
+-        if (gain == 1.0F) {
+-          return sample;
+-        }
+-        float x = static_cast<float>(sample) / 32768.0F * gain;
+-        const float a = std::fabs(x);
+-        if (a > 0.5F) {
+-          const float y = 0.5F + 0.5F * std::tanh((a - 0.5F) / 0.5F);
+-          x = x < 0 ? -y : y;
+-        }
+-        return static_cast<std::int16_t>(std::lrint(std::clamp(x, -1.0F, 32767.0F / 32768.0F) * 32768.0F));
+-      }
+-
+-      void emit_haptics(const feedback_queue_t &queue, std::uint16_t index, std::span<const std::int16_t> samples, std::chrono::steady_clock::time_point now) {
++      void emit_haptics(const feedback_queue_t &queue, std::uint16_t index, std::span<const std::int16_t> samples) {
+         const std::size_t frames = std::min<std::size_t>(samples.size() / 4, ML_HAPTICS_MAX_FRAMES);
+         if (frames == 0) {
+           return;
+         }
+-        const float gain = haptics_gain(now);
+         std::array<std::int16_t, ML_HAPTICS_MAX_FRAMES * 2> actuators {};
+         for (std::size_t frame = 0; frame < frames; ++frame) {
+-          actuators[frame * 2] = shape(samples[frame * 4 + 2], gain);
+-          actuators[frame * 2 + 1] = shape(samples[frame * 4 + 3], gain);
++          actuators[frame * 2] = samples[frame * 4 + 2];
++          actuators[frame * 2 + 1] = samples[frame * 4 + 3];
+         }
+         gamepad_feedback_msg_t message {};
+         message.type = gamepad_feedback_e::haptics_pcm;
+@@ -444,8 +398,6 @@ namespace platf::virtualhid {
+ 
+       ds5_pcm::block_packetizer packetizer_;  ///< USB session thread only.
+       std::uint32_t haptics_sequence_ = 0;
+-      float gain_ = 1.0F;  ///< USB session thread only.
+-      std::chrono::steady_clock::time_point gain_checked_ {};
+       std::uint32_t speaker_sequence_ = 0;
+       std::uint64_t sample_position_ = 0;
+     };
+diff --git a/src_assets/common/assets/web/DualSense.vue b/src_assets/common/assets/web/DualSense.vue
+index e9665e4..e42a97d 100644
+--- a/src_assets/common/assets/web/DualSense.vue
++++ b/src_assets/common/assets/web/DualSense.vue
+@@ -23,8 +23,6 @@
+           <dd class="col-sm-8">{{ status.destination || $t('dualsense.no_destination') }}</dd>
+           <dt class="col-sm-4">{{ $t('dualsense.channels') }}</dt>
+           <dd class="col-sm-8">{{ status.channels ?? '-' }}</dd>
+-          <dt class="col-sm-4">{{ $t('dualsense.gain') }}</dt>
+-          <dd class="col-sm-8">{{ status.gain !== undefined ? Number(status.gain).toFixed(2) : '-' }}</dd>
+           <dt class="col-sm-4">{{ $t('dualsense.packets') }}</dt>
+           <dd class="col-sm-8 mb-0">{{ status.packets ?? '-' }}</dd>
+         </dl>
+@@ -56,15 +54,6 @@
+           </select>
+           <div class="form-text">{{ $t('dualsense.channels_note') }}</div>
+         </div>
+-        <div class="mb-3">
+-          <label for="dualsense-gain" class="form-label d-flex justify-content-between">
+-            <span>{{ $t('dualsense.gain') }}</span>
+-            <output for="dualsense-gain">{{ Number(form.gain).toFixed(2) }}</output>
+-          </label>
+-          <input id="dualsense-gain" v-model.number="form.gain" type="range" class="form-range"
+-                 min="0" max="4" step="0.05">
+-          <div class="form-text">{{ $t('dualsense.gain_note') }}</div>
+-        </div>
+         <button type="submit" class="btn btn-primary" :disabled="saving">
+           <save :size="18" class="icon"></save>
+           {{ $t('dualsense.save') }}
+@@ -93,7 +82,7 @@
+     data() {
+       return {
+         status: {attached: false},
+-        form: {channels: 2, gain: 1},
++        form: {channels: 2},
+         formLoaded: false,
+         levels: [0, 1, 2, 3].map(() => ({db: -120, percent: 0})),
+         levelLabels: [
+@@ -135,7 +124,7 @@
+           this.loadError = false;
+           this.status = body.status || {attached: false};
+           if (!this.formLoaded && body.settings) {
+-            this.form = {channels: body.settings.channels, gain: body.settings.gain};
++            this.form = {channels: body.settings.channels};
+             this.formLoaded = true;
+           }
+           this.updateLevels(this.status.peak_db);
+@@ -161,7 +150,7 @@
+       },
+ 
+       /**
+-       * Save channels and gain; the driver applies the gain live and the channels at the next connection.
++       * Save the channel count; the driver applies it at the next connection.
+        */
+       async save() {
+         this.saving = true;
+@@ -171,13 +160,12 @@
+             method: 'POST',
+             headers: {'Content-Type': 'application/json'},
+             body: JSON.stringify({
+-              gain: Number(this.form.gain),
+               channels: Number(this.form.channels),
+             }),
+           });
+           const result = await response.json();
+           if (response.ok && result.status === true) {
+-            this.form = {channels: result.settings.channels, gain: result.settings.gain};
++            this.form = {channels: result.settings.channels};
+             this.message = {type: 'success', text: this.i18n.t('dualsense.saved')};
+           } else {
+             this.message = {type: 'danger', text: `${this.i18n.t('dualsense.save_failure')} ${result.error || ''}`.trim()};
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index dfe8d5f..26b11fa 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -623,7 +623,6 @@
+     "destination": "Haptics destination",
+     "no_destination": "Not set (driver default)",
+     "channels": "Channels",
+-    "gain": "Haptics gain",
+     "packets": "Packets",
+     "level": "Output level",
+     "level_speaker_left": "Speaker L",
+@@ -634,7 +633,6 @@
+     "channels_2": "2 channels: haptics only",
+     "channels_4": "4 channels: speaker + haptics",
+     "channels_note": "Applied to the next connection.",
+-    "gain_note": "Applied live, without reconnecting.",
+     "save": "Save",
+     "saved": "Settings saved.",
+     "save_failure": "Settings could not be saved.",
+diff --git a/src_assets/common/assets/web/public/assets/locale/fr.json b/src_assets/common/assets/web/public/assets/locale/fr.json
+index 9707930..f25ecfd 100644
+--- a/src_assets/common/assets/web/public/assets/locale/fr.json
++++ b/src_assets/common/assets/web/public/assets/locale/fr.json
+@@ -612,7 +612,6 @@
+     "destination": "Destination des haptiques",
+     "no_destination": "Non définie (défaut du pilote)",
+     "channels": "Canaux",
+-    "gain": "Gain des haptiques",
+     "packets": "Paquets",
+     "level": "Niveau de sortie",
+     "level_speaker_left": "Haut-parleur G",
+@@ -623,7 +622,6 @@
+     "channels_2": "2 canaux : haptiques seules",
+     "channels_4": "4 canaux : haut-parleur + haptiques",
+     "channels_note": "Appliqué à la prochaine connexion.",
+-    "gain_note": "Appliqué à chaud, sans reconnexion.",
+     "save": "Enregistrer",
+     "saved": "Réglages enregistrés.",
+     "save_failure": "Les réglages n'ont pas pu être enregistrés.",
+diff --git a/tests/unit/test_dualsense_settings.cpp b/tests/unit/test_dualsense_settings.cpp
+index 86af9c5..03b43cb 100644
+--- a/tests/unit/test_dualsense_settings.cpp
++++ b/tests/unit/test_dualsense_settings.cpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <filesystem>
+ #include <fstream>
++#include <iterator>
+ #include <optional>
+ #include <string>
+ #include <system_error>
+@@ -128,10 +129,10 @@ TEST_F(DualsenseSettingsTest, HapticsDestinationDefersToAnExplicitDestination) {
+ TEST_F(DualsenseSettingsTest, SaveSettingsWritesAFileReadBackByGetState) {
+   const auto path = use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf");
+ 
+-  const auto saved = dualsense::save_settings(R"({"gain": 1.5, "channels": 4})");
++  const auto saved = dualsense::save_settings(R"({"channels": 4})");
+ 
+   ASSERT_TRUE(saved) << saved.error();
+-  EXPECT_EQ(*saved, (nlohmann::json {{"gain", 1.5}, {"channels", 4}}));
++  EXPECT_EQ(*saved, (nlohmann::json {{"channels", 4}}));
+   EXPECT_TRUE(std::filesystem::exists(path));
+   EXPECT_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+   EXPECT_EQ(dualsense::get_state()["settings"], *saved);
+@@ -143,14 +144,11 @@ TEST_F(DualsenseSettingsTest, SaveSettingsRefusesInvalidRequests) {
+   for (const auto *body : {
+          "not json",
+          "[1, 4]",
+-         R"({"channels": 4})",
+-         R"({"gain": 0, "channels": 4})",
+-         R"({"gain": 64.5, "channels": 4})",
+-         R"({"gain": "1", "channels": 4})",
++         R"({})",
+          R"({"gain": 1})",
+-         R"({"gain": 1, "channels": 3})",
+-         R"({"gain": 1, "channels": 2.0})",
+-         R"({"gain": 1, "channels": 4294967298})",
++         R"({"channels": 3})",
++         R"({"channels": 2.0})",
++         R"({"channels": 4294967298})",
+        }) {
+     const auto saved = dualsense::save_settings(body);
+     ASSERT_FALSE(saved) << body;
+@@ -160,7 +158,7 @@ TEST_F(DualsenseSettingsTest, SaveSettingsRefusesInvalidRequests) {
+ }
+ 
+ TEST_F(DualsenseSettingsTest, SaveSettingsNeedsTheSettingsFileVariable) {
+-  const auto saved = dualsense::save_settings(R"({"gain": 1, "channels": 2})");
++  const auto saved = dualsense::save_settings(R"({"channels": 2})");
+ 
+   ASSERT_FALSE(saved);
+   EXPECT_EQ(saved.error(), "LIBVIRTUALHID_DUALSENSE_SETTINGS is not set");
+@@ -168,13 +166,13 @@ TEST_F(DualsenseSettingsTest, SaveSettingsNeedsTheSettingsFileVariable) {
+ 
+ TEST_F(DualsenseSettingsTest, GetStateFallsBackPerKeyAndToTheChannelDefault) {
+   lizardbyte::common::set_env("LIBVIRTUALHID_DUALSENSE_RTP_CHANNELS", "4");
+-  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"gain", 1.0}, {"channels", 4}}));
++  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 4}}));
+ 
+   use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf", "# comment\ngain = abc\nchannels = 2\nno separator\nunknown=1\n");
+-  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"gain", 1.0}, {"channels", 2}}));
++  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 2}}));
+ 
+   use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf", "gain=2.5\nchannels=3\n");
+-  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"gain", 2.5}, {"channels", 4}}));
++  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 4}}));
+ }
+ 
+ TEST_F(DualsenseSettingsTest, GetStateReportsTheDriverStatusOrDetached) {
+@@ -190,3 +188,15 @@ TEST_F(DualsenseSettingsTest, GetStateReportsTheDriverStatusOrDetached) {
+   use_file("LIBVIRTUALHID_DUALSENSE_STATUS", "status.json", R"({"attached": true, "vhci_port": 0})");
+   EXPECT_EQ(dualsense::get_state()["status"], (nlohmann::json {{"attached", true}, {"vhci_port", 0}}));
+ }
++
++TEST_F(DualsenseSettingsTest, SaveSettingsDropsAnOldGainLine) {
++  const auto path = use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf", "gain=4\nchannels=2\n");
++
++  const auto saved = dualsense::save_settings(R"({"channels": 4})");
++
++  ASSERT_TRUE(saved) << saved.error();
++  std::ifstream in {path};
++  const std::string content {std::istreambuf_iterator<char> {in}, {}};
++  EXPECT_EQ(content.find("gain="), std::string::npos) << content;
++  EXPECT_NE(content.find("channels=4"), std::string::npos) << content;
++}

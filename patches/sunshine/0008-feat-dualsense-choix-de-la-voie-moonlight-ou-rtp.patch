@@ -1,0 +1,305 @@
+From: Gunnm92 <gunnm44@gmail.com>
+Subject: [PATCH] feat(dualsense): choix de la voie du son de la manette (Moonlight ou RTP)
+
+Page DualSense : « Voie du son de la manette », Moonlight (auto) ou RTP
+(réglage path= du fichier, appliqué à la prochaine connexion). En auto, la
+voie Moonlight sert les clients qui la négocient, le RTP les autres ; en
+RTP, la destination RTP est donnée au pilote même pour un client qui
+négocie la voie Moonlight, et aucun transfert Moonlight n'est créé.
+
+diff --git a/src/dualsense_settings.cpp b/src/dualsense_settings.cpp
+index a630feb..7acd657 100644
+--- a/src/dualsense_settings.cpp
++++ b/src/dualsense_settings.cpp
+@@ -42,12 +42,17 @@ namespace dualsense {
+      */
+     struct settings_t {
+       int channels {2};  ///< 2 = haptics only, 4 = speaker + haptics.
++      std::string path {"auto"};  ///< "auto" = Moonlight when the client negotiates it, else RTP; "rtp" = always RTP.
+     };
+ 
+     bool valid_channels(std::int64_t channels) {
+       return channels == 2 || channels == 4;
+     }
+ 
++    bool valid_path(std::string_view path) {
++      return path == "auto"sv || path == "rtp"sv;
++    }
++
+     std::string env_value(std::string_view name) {
+       return lizardbyte::common::get_env(std::string {name});
+     }
+@@ -138,6 +143,8 @@ namespace dualsense {
+           if (const auto channels = parse_number<int>(value); channels && valid_channels(*channels)) {
+             settings.channels = *channels;
+           }
++        } else if (key == "path"sv && valid_path(value)) {
++          settings.path = std::string {value};
+         }
+       }
+       return settings;
+@@ -150,8 +157,11 @@ namespace dualsense {
+       return std::format(
+         "# Sunshine DualSense haptics settings (Web UI page DualSense).\n"
+         "# channels: 2 = haptics only, 4 = speaker + haptics, applied at the next connection.\n"
+-        "channels={}\n",
+-        settings.channels
++        "# path: auto = Moonlight when the client negotiates it, else RTP; rtp = always RTP; applied at the next connection.\n"
++        "channels={}\n"
++        "path={}\n",
++        settings.channels,
++        settings.path
+       );
+     }
+ 
+@@ -208,7 +218,14 @@ namespace dualsense {
+       if (channels_it == request.end() || !channels_it->is_number_integer() || !valid_channels(channels_it->get<std::int64_t>())) {
+         return std::unexpected {"channels must be 2 or 4"s};
+       }
+-      return settings_t {static_cast<int>(channels_it->get<std::int64_t>())};
++      settings_t settings {static_cast<int>(channels_it->get<std::int64_t>())};
++      if (const auto path_it = request.find("path"); path_it != request.end()) {
++        if (!path_it->is_string() || !valid_path(path_it->get<std::string>())) {
++          return std::unexpected {"path must be \"auto\" or \"rtp\""s};
++        }
++        settings.path = path_it->get<std::string>();
++      }
++      return settings;
+     }
+   }  // namespace
+ 
+@@ -248,7 +265,7 @@ namespace dualsense {
+     const auto settings = read_settings();
+ 
+     nlohmann::json state;
+-    state["settings"] = {{"channels", settings.channels}};
++    state["settings"] = {{"channels", settings.channels}, {"path", settings.path}};
+     state["status"] = read_status();
+     return state;
+   }
+@@ -272,8 +289,12 @@ namespace dualsense {
+       return std::unexpected {written.error()};
+     }
+ 
+-    BOOST_LOG(info) << "DualSense settings saved: channels="sv << settings->channels;
+-    return nlohmann::json {{"channels", settings->channels}};
++    BOOST_LOG(info) << "DualSense settings saved: channels="sv << settings->channels << " path="sv << settings->path;
++    return nlohmann::json {{"channels", settings->channels}, {"path", settings->path}};
++  }
++
++  bool force_rtp() {
++    return read_settings().path == "rtp"sv;
+   }
+ 
+ }  // namespace dualsense
+diff --git a/src/dualsense_settings.h b/src/dualsense_settings.h
+index db461d5..af7acad 100644
+--- a/src/dualsense_settings.h
++++ b/src/dualsense_settings.h
+@@ -37,16 +37,21 @@ namespace dualsense {
+   /**
+    * @brief Current settings (file or defaults) and the driver status (file or detached).
+    *
+-   * @return {"settings": {"channels": 2|4}, "status": <status file content or {"attached": false}>}
++   * @return {"settings": {"channels": 2|4, "path": "auto"|"rtp"}, "status": <status file content or {"attached": false}>}
+    */
+   nlohmann::json get_state();
+ 
+   /**
+    * @brief Validate a settings request and rewrite the settings file atomically.
+    *
+-   * @param body JSON body: {"channels": 2|4}.
++   * @param body JSON body: {"channels": 2|4, "path": "auto"|"rtp"}; path is optional ("auto").
+    * @return The saved settings, or a client-facing message when the request is refused or the file cannot be written.
+    */
+   std::expected<nlohmann::json, std::string> save_settings(const std::string &body);
+ 
++  /**
++   * @brief True when the DualSense page asks for the RTP path even for clients that negotiate Moonlight PCM.
++   */
++  bool force_rtp();
++
+ }  // namespace dualsense
+diff --git a/src/platform/virtualhid_input.cpp b/src/platform/virtualhid_input.cpp
+index 3c35168..15e7c48 100644
+--- a/src/platform/virtualhid_input.cpp
++++ b/src/platform/virtualhid_input.cpp
+@@ -273,8 +273,9 @@ namespace platf::virtualhid {
+       result.has_rgb_led = metadata.capabilities & LI_CCAP_RGB_LED;
+       result.has_battery = metadata.capabilities & LI_CCAP_BATTERY_STATE;
+       result.stable_id = gamepad_stable_id(id, profile);
+-      // Clients that negotiate actuator PCM receive it over the control channel, so the RTP duplicate is skipped.
+-      if (profile.gamepad_kind == lvh::GamepadProfileKind::dualsense && !(metadata.capabilities & LI_CCAP_HAPTICS_PCM)) {
++      // Clients that negotiate actuator PCM receive it over the control channel, so the RTP duplicate is skipped,
++      // unless the DualSense page forces the RTP path.
++      if (profile.gamepad_kind == lvh::GamepadProfileKind::dualsense && (!(metadata.capabilities & LI_CCAP_HAPTICS_PCM) || dualsense::force_rtp())) {
+         result.haptics_destination = dualsense::haptics_destination(metadata.client_address);
+       }
+       return result;
+@@ -425,6 +426,10 @@ namespace platf::virtualhid {
+       if (!haptics && !speaker) {
+         return nullptr;
+       }
++      if (dualsense::force_rtp()) {
++        BOOST_LOG(info) << "DualSense audio forwarding for gamepad "sv << id.globalIndex << ": off, the DualSense page forces the RTP path"sv;
++        return nullptr;
++      }
+       BOOST_LOG(info) << "DualSense audio forwarding for gamepad "sv << id.globalIndex << ": haptics="sv << haptics << " speaker="sv << speaker;
+       return std::make_shared<pcm_forwarder_t>(haptics, speaker, speaker ? metadata.speaker_owner : 0);
+     }
+diff --git a/src_assets/common/assets/web/DualSense.vue b/src_assets/common/assets/web/DualSense.vue
+index e42a97d..8c4fcfb 100644
+--- a/src_assets/common/assets/web/DualSense.vue
++++ b/src_assets/common/assets/web/DualSense.vue
+@@ -46,6 +46,14 @@
+     <form class="card mb-4" @submit.prevent="save">
+       <div class="card-body">
+         <h2 class="h5">{{ $t('dualsense.settings') }}</h2>
++        <div class="mb-3">
++          <label for="dualsense-path" class="form-label">{{ $t('dualsense.path') }}</label>
++          <select id="dualsense-path" v-model="form.path" class="form-select">
++            <option value="auto">{{ $t('dualsense.path_auto') }}</option>
++            <option value="rtp">{{ $t('dualsense.path_rtp') }}</option>
++          </select>
++          <div class="form-text">{{ $t('dualsense.path_note') }}</div>
++        </div>
+         <div class="mb-3">
+           <label for="dualsense-channels" class="form-label">{{ $t('dualsense.channels') }}</label>
+           <select id="dualsense-channels" v-model.number="form.channels" class="form-select">
+@@ -82,7 +90,7 @@
+     data() {
+       return {
+         status: {attached: false},
+-        form: {channels: 2},
++        form: {channels: 2, path: 'auto'},
+         formLoaded: false,
+         levels: [0, 1, 2, 3].map(() => ({db: -120, percent: 0})),
+         levelLabels: [
+@@ -124,7 +132,7 @@
+           this.loadError = false;
+           this.status = body.status || {attached: false};
+           if (!this.formLoaded && body.settings) {
+-            this.form = {channels: body.settings.channels};
++            this.form = {channels: body.settings.channels, path: body.settings.path || 'auto'};
+             this.formLoaded = true;
+           }
+           this.updateLevels(this.status.peak_db);
+@@ -150,7 +158,7 @@
+       },
+ 
+       /**
+-       * Save the channel count; the driver applies it at the next connection.
++       * Save the path and the channel count; both apply at the next connection.
+        */
+       async save() {
+         this.saving = true;
+@@ -161,11 +169,12 @@
+             headers: {'Content-Type': 'application/json'},
+             body: JSON.stringify({
+               channels: Number(this.form.channels),
++              path: this.form.path,
+             }),
+           });
+           const result = await response.json();
+           if (response.ok && result.status === true) {
+-            this.form = {channels: result.settings.channels};
++            this.form = {channels: result.settings.channels, path: result.settings.path || 'auto'};
+             this.message = {type: 'success', text: this.i18n.t('dualsense.saved')};
+           } else {
+             this.message = {type: 'danger', text: `${this.i18n.t('dualsense.save_failure')} ${result.error || ''}`.trim()};
+diff --git a/src_assets/common/assets/web/public/assets/locale/en.json b/src_assets/common/assets/web/public/assets/locale/en.json
+index 26b11fa..4170033 100644
+--- a/src_assets/common/assets/web/public/assets/locale/en.json
++++ b/src_assets/common/assets/web/public/assets/locale/en.json
+@@ -633,6 +633,10 @@
+     "channels_2": "2 channels: haptics only",
+     "channels_4": "4 channels: speaker + haptics",
+     "channels_note": "Applied to the next connection.",
++    "path": "Controller audio path",
++    "path_auto": "Moonlight (auto): RTP when the client does not support it",
++    "path_rtp": "RTP (ds5-usbip-client)",
++    "path_note": "Applied at the next connection. Channels apply to RTP only.",
+     "save": "Save",
+     "saved": "Settings saved.",
+     "save_failure": "Settings could not be saved.",
+diff --git a/src_assets/common/assets/web/public/assets/locale/fr.json b/src_assets/common/assets/web/public/assets/locale/fr.json
+index f25ecfd..1edbb4a 100644
+--- a/src_assets/common/assets/web/public/assets/locale/fr.json
++++ b/src_assets/common/assets/web/public/assets/locale/fr.json
+@@ -622,6 +622,10 @@
+     "channels_2": "2 canaux : haptiques seules",
+     "channels_4": "4 canaux : haut-parleur + haptiques",
+     "channels_note": "Appliqué à la prochaine connexion.",
++    "path": "Voie du son de la manette",
++    "path_auto": "Moonlight (auto) : RTP si le client ne gère pas Moonlight",
++    "path_rtp": "RTP (ds5-usbip-client)",
++    "path_note": "Appliqué à la prochaine connexion. Les canaux ne concernent que le RTP.",
+     "save": "Enregistrer",
+     "saved": "Réglages enregistrés.",
+     "save_failure": "Les réglages n'ont pas pu être enregistrés.",
+diff --git a/tests/unit/test_dualsense_settings.cpp b/tests/unit/test_dualsense_settings.cpp
+index 03b43cb..3819d0c 100644
+--- a/tests/unit/test_dualsense_settings.cpp
++++ b/tests/unit/test_dualsense_settings.cpp
+@@ -132,7 +132,7 @@ TEST_F(DualsenseSettingsTest, SaveSettingsWritesAFileReadBackByGetState) {
+   const auto saved = dualsense::save_settings(R"({"channels": 4})");
+ 
+   ASSERT_TRUE(saved) << saved.error();
+-  EXPECT_EQ(*saved, (nlohmann::json {{"channels", 4}}));
++  EXPECT_EQ(*saved, (nlohmann::json {{"channels", 4}, {"path", "auto"}}));
+   EXPECT_TRUE(std::filesystem::exists(path));
+   EXPECT_FALSE(std::filesystem::exists(path.string() + ".tmp"));
+   EXPECT_EQ(dualsense::get_state()["settings"], *saved);
+@@ -166,13 +166,13 @@ TEST_F(DualsenseSettingsTest, SaveSettingsNeedsTheSettingsFileVariable) {
+ 
+ TEST_F(DualsenseSettingsTest, GetStateFallsBackPerKeyAndToTheChannelDefault) {
+   lizardbyte::common::set_env("LIBVIRTUALHID_DUALSENSE_RTP_CHANNELS", "4");
+-  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 4}}));
++  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 4}, {"path", "auto"}}));
+ 
+   use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf", "# comment\ngain = abc\nchannels = 2\nno separator\nunknown=1\n");
+-  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 2}}));
++  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 2}, {"path", "auto"}}));
+ 
+   use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf", "gain=2.5\nchannels=3\n");
+-  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 4}}));
++  EXPECT_EQ(dualsense::get_state()["settings"], (nlohmann::json {{"channels", 4}, {"path", "auto"}}));
+ }
+ 
+ TEST_F(DualsenseSettingsTest, GetStateReportsTheDriverStatusOrDetached) {
+@@ -200,3 +200,35 @@ TEST_F(DualsenseSettingsTest, SaveSettingsDropsAnOldGainLine) {
+   EXPECT_EQ(content.find("gain="), std::string::npos) << content;
+   EXPECT_NE(content.find("channels=4"), std::string::npos) << content;
+ }
++
++TEST_F(DualsenseSettingsTest, SaveSettingsStoresThePathReadBackByForceRtp) {
++  use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf");
++  EXPECT_FALSE(dualsense::force_rtp());
++
++  const auto saved = dualsense::save_settings(R"({"channels": 4, "path": "rtp"})");
++
++  ASSERT_TRUE(saved) << saved.error();
++  EXPECT_EQ((*saved)["path"], "rtp");
++  EXPECT_EQ(dualsense::get_state()["settings"]["path"], "rtp");
++  EXPECT_TRUE(dualsense::force_rtp());
++
++  ASSERT_TRUE(dualsense::save_settings(R"({"channels": 4, "path": "auto"})"));
++  EXPECT_FALSE(dualsense::force_rtp());
++}
++
++TEST_F(DualsenseSettingsTest, SaveSettingsRefusesAnUnknownPath) {
++  use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf");
++
++  for (const auto *body : {R"({"channels": 4, "path": "moonlight"})", R"({"channels": 4, "path": 1})"}) {
++    const auto saved = dualsense::save_settings(body);
++    ASSERT_FALSE(saved) << body;
++    EXPECT_EQ(saved.error(), "path must be \"auto\" or \"rtp\"") << body;
++  }
++}
++
++TEST_F(DualsenseSettingsTest, ForceRtpIgnoresAnInvalidPathLine) {
++  use_file("LIBVIRTUALHID_DUALSENSE_SETTINGS", "dualsense.conf", "channels=4\npath=bogus\n");
++
++  EXPECT_FALSE(dualsense::force_rtp());
++  EXPECT_EQ(dualsense::get_state()["settings"]["path"], "auto");
++}

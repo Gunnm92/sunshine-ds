@@ -1,0 +1,170 @@
+From: Gunnm92 <gunnm44@gmail.com>
+Subject: [PATCH] perf(dualsense): pas d'envoi des blocs de silence en voie Moonlight
+
+Tant que le jeu tient la sortie son de la manette ouverte, la manette
+virtuelle reçoit un bloc par milliseconde, silences compris : ~1 000
+paquets haptiques et ~200 paquets haut-parleur par seconde partaient vers
+le client, qui jette pourtant les blocs nuls au repos. Un bloc entièrement
+nul n'est plus envoyé 100 ms après le dernier échantillon non nul (la fin
+d'un effet passe, le client se met au repos après 60 ms) ; le premier
+bloc haut-parleur après une coupure porte le drapeau de discontinuité.
+
+diff --git a/src/ds5_pcm_packetizer.h b/src/ds5_pcm_packetizer.h
+index af7b89c..d55a314 100644
+--- a/src/ds5_pcm_packetizer.h
++++ b/src/ds5_pcm_packetizer.h
+@@ -9,6 +9,7 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <algorithm>
+ #include <span>
+ 
+ namespace ds5_pcm {
+@@ -93,4 +94,34 @@ namespace ds5_pcm {
+       out[2 * i + 1] = static_cast<std::uint8_t>(value >> 8);
+     }
+   }
++  /**
++   * @brief Decides whether a PCM block is worth sending: silence is suppressed once a hold time has passed.
++   * @details A block with a non-zero sample always passes and restarts the hold; an all-zero block passes
++   * only within @p hold of the last non-zero one, so the tail of an effect is not cut. Before any sound,
++   * zero blocks do not pass. One thread only.
++   */
++  class silence_gate {
++  public:
++    explicit silence_gate(std::chrono::milliseconds hold = std::chrono::milliseconds {100}):
++        hold_ {hold} {}
++
++    /**
++     * @brief True when the block must be sent.
++     */
++    bool pass(std::span<const std::int16_t> samples, std::chrono::steady_clock::time_point now) {
++      if (std::ranges::any_of(samples, [](std::int16_t sample) {
++            return sample != 0;
++          })) {
++        last_sound_ = now;
++        heard_ = true;
++        return true;
++      }
++      return heard_ && now - last_sound_ <= hold_;
++    }
++
++  private:
++    std::chrono::milliseconds hold_;  ///< How long zero blocks keep passing after the last non-zero sample.
++    std::chrono::steady_clock::time_point last_sound_ {};  ///< Last block with a non-zero sample.
++    bool heard_ = false;  ///< A non-zero sample has been seen.
++  };
+ }  // namespace ds5_pcm
+diff --git a/src/platform/virtualhid_input.cpp b/src/platform/virtualhid_input.cpp
+index 510aef7..3c35168 100644
+--- a/src/platform/virtualhid_input.cpp
++++ b/src/platform/virtualhid_input.cpp
+@@ -332,17 +332,17 @@ namespace platf::virtualhid {
+         const auto now = std::chrono::steady_clock::now();
+         if (haptics_) {
+           // Actuators leave every 1 ms block (48 frames) instead of every 240 frames: 4 ms less latency.
+-          emit_haptics(queue, index, samples);
++          emit_haptics(queue, index, samples, now);
+         }
+         if (speaker_) {
+           packetizer_.push(samples, now, [&](const ds5_pcm::block_pair_t &block) {
+-            emit_speaker(queue, index, block);
++            emit_speaker(queue, index, block, now);
+           });
+         }
+       }
+ 
+     private:
+-      void emit_haptics(const feedback_queue_t &queue, std::uint16_t index, std::span<const std::int16_t> samples) {
++      void emit_haptics(const feedback_queue_t &queue, std::uint16_t index, std::span<const std::int16_t> samples, std::chrono::steady_clock::time_point now) {
+         const std::size_t frames = std::min<std::size_t>(samples.size() / 4, ML_HAPTICS_MAX_FRAMES);
+         if (frames == 0) {
+           return;
+@@ -352,6 +352,10 @@ namespace platf::virtualhid {
+           actuators[frame * 2] = samples[frame * 4 + 2];
+           actuators[frame * 2 + 1] = samples[frame * 4 + 3];
+         }
++        // Silence is not sent once the tail of the last effect has passed (the client ignores it at rest).
++        if (!haptics_gate_.pass(std::span<const std::int16_t> {actuators.data(), frames * 2}, now)) {
++          return;
++        }
+         gamepad_feedback_msg_t message {};
+         message.type = gamepad_feedback_e::haptics_pcm;
+         message.id = index;
+@@ -367,7 +371,13 @@ namespace platf::virtualhid {
+         }
+       }
+ 
+-      void emit_speaker(const feedback_queue_t &queue, std::uint16_t index, const ds5_pcm::block_pair_t &block) {
++      void emit_speaker(const feedback_queue_t &queue, std::uint16_t index, const ds5_pcm::block_pair_t &block, std::chrono::steady_clock::time_point now) {
++        if (!speaker_gate_.pass(block.speaker, now)) {
++          // Not sent: the position still advances, and the next sent block is flagged as a discontinuity.
++          sample_position_ += ds5_pcm::frames_per_block;
++          speaker_suppressed_ = true;
++          return;
++        }
+         gamepad_feedback_msg_t message {};
+         message.type = gamepad_feedback_e::speaker_pcm;
+         message.id = index;
+@@ -377,7 +387,8 @@ namespace platf::virtualhid {
+         pcm.generation = speaker_epoch_->load(std::memory_order_acquire);
+         pcm.sequence = speaker_sequence_++;
+         pcm.sample_position = sample_position_;
+-        pcm.flags = block.discontinuity ? 1 : 0;
++        pcm.flags = block.discontinuity || speaker_suppressed_ ? 1 : 0;
++        speaker_suppressed_ = false;
+         ds5_pcm::pack_s16le(block.speaker, pcm.samples);
+         // Sequence and position advance even when the queue keeps no copy, so a gap is visible to the client.
+         sample_position_ += ds5_pcm::frames_per_block;
+@@ -397,6 +408,9 @@ namespace platf::virtualhid {
+       std::uint16_t index_ = 0;
+ 
+       ds5_pcm::block_packetizer packetizer_;  ///< USB session thread only.
++      ds5_pcm::silence_gate haptics_gate_;  ///< USB session thread only.
++      ds5_pcm::silence_gate speaker_gate_;  ///< USB session thread only.
++      bool speaker_suppressed_ = false;  ///< Speaker blocks were suppressed since the last one sent. USB session thread only.
+       std::uint32_t haptics_sequence_ = 0;
+       std::uint32_t speaker_sequence_ = 0;
+       std::uint64_t sample_position_ = 0;
+diff --git a/tests/unit/test_ds5_pcm.cpp b/tests/unit/test_ds5_pcm.cpp
+index 26d3f53..9384d8d 100644
+--- a/tests/unit/test_ds5_pcm.cpp
++++ b/tests/unit/test_ds5_pcm.cpp
+@@ -275,3 +275,36 @@ TEST(Ds5PcmTest, PackS16LeWritesLittleEndian) {
+   EXPECT_EQ(out[2], 0x34);
+   EXPECT_EQ(out[3], 0x12);
+ }
++
++TEST(Ds5PcmTest, SilenceGateDropsZeroBlocksBeforeAnySound) {
++  ds5_pcm::silence_gate gate;
++  const std::array<std::int16_t, 4> zeros {};
++
++  EXPECT_FALSE(gate.pass(zeros, std::chrono::steady_clock::time_point {} + 1s));
++}
++
++TEST(Ds5PcmTest, SilenceGateKeepsSendingForTheHoldAfterSound) {
++  ds5_pcm::silence_gate gate;
++  const auto t0 = std::chrono::steady_clock::time_point {} + 1s;
++  const std::array<std::int16_t, 4> zeros {};
++  const std::array<std::int16_t, 4> sound {0, 0, 0, -7};
++
++  EXPECT_TRUE(gate.pass(sound, t0));
++  EXPECT_TRUE(gate.pass(zeros, t0 + 99ms));
++  EXPECT_TRUE(gate.pass(zeros, t0 + 100ms));
++  EXPECT_FALSE(gate.pass(zeros, t0 + 101ms));
++  EXPECT_TRUE(gate.pass(sound, t0 + 500ms));
++  EXPECT_TRUE(gate.pass(zeros, t0 + 550ms));
++  EXPECT_FALSE(gate.pass(zeros, t0 + 601ms));
++}
++
++TEST(Ds5PcmTest, SilenceGateHoldIsConfigurable) {
++  ds5_pcm::silence_gate gate {20ms};
++  const auto t0 = std::chrono::steady_clock::time_point {} + 1s;
++  const std::array<std::int16_t, 2> zeros {};
++  const std::array<std::int16_t, 2> sound {1, 0};
++
++  EXPECT_TRUE(gate.pass(sound, t0));
++  EXPECT_TRUE(gate.pass(zeros, t0 + 20ms));
++  EXPECT_FALSE(gate.pass(zeros, t0 + 21ms));
++}

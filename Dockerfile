@@ -20,6 +20,8 @@
 #   REQUIRE_USBIP  1 (défaut) : le binaire doit contenir le backend USB/IP
 #                  (chaîne LIBVIRTUALHID_DUALSENSE_USBIP, patch 0002) ;
 #                  0 tant que ce patch n'est pas prêt.
+#   BUILD_JOBS     compilations parallèles (défaut 8). nproc (28 sur l'hôte)
+#                  a saturé la mémoire d'Unraid, sans swap, le 29/11.
 #   SUNSHINE_TEST_FILTER  filtre gtest des tests unitaires de Sunshine lancés
 #                  (ceux des patches et des fichiers qu'ils touchent ; les
 #                  autres demandent GPU, écran ou périphériques).
@@ -28,6 +30,7 @@ ARG SUNSHINE_TAG=""
 ARG DS5_USBIP_REF=main
 ARG LVH_COMMIT=""
 ARG REQUIRE_USBIP=1
+ARG BUILD_JOBS=8
 ARG SUNSHINE_TEST_FILTER="DualsenseSettingsTest.*:InputGamepadSessionTest.*:NetworkClassificationTest.*:Ds5PcmTest.*"
 
 # ── Base commune : toolchain + DisableSandboxNetwork (sans lui, pacman refuse
@@ -122,13 +125,14 @@ RUN set -e; \
 # ces tests-là sont exclus, tout le reste doit passer.
 FROM src AS test
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+ARG BUILD_JOBS
 ENV LVH_DEVICE_TESTS='^(LinuxRuntimeTest\.LinuxUhidSmokeTestRequiresPrerequisites|LinuxRuntimeTest\.LinuxUinputSmokeTestRequiresPrerequisites|LinuxConsumerTest\.(SdlSeesGenericCanonicalButtons|SdlSeesXbox360CanonicalButtons|SdlSeesXboxOneCanonicalButtons|SdlSeesXboxGuideChordsWithXpadneoShiftMode|SdlSeesXboxSeriesCanonicalButtons|Sdl3SeesXboxOneIdentityMappingsAndFourMotorRumble|Sdl3SeesXboxSeriesIdentityMappingsAndFourMotorRumble|SdlSeesSwitchProCanonicalButtons|SdlKeepsIdleSwitchProConnected|SdlSeesDualSenseUsbControllerBehavior|SdlSeesDualShock4UsbControllerBehavior|SdlSeesDualShock4BluetoothControllerBehavior|SdlSeesDualSenseBluetoothControllerDiscovery|LibinputSeesUinputKeyboardKeys|UinputKeyboardKeepsReleasedKeyUpUnderRapidTransitions|LibinputSeesSplitUinputMouseMotionAndButtons|LibinputSeesUinputTouchscreenContacts|LibinputSeesUinputTrackpadButton|LibinputSeesUinputPenTabletTool))$'
 RUN cmake -S /lvh -B /lvh/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DBUILD_TESTS=ON \
       -DBUILD_DOCS=OFF \
       -DLIBVIRTUALHID_WARNINGS_AS_ERRORS=ON && \
-    cmake --build /lvh/build --parallel && \
+    cmake --build /lvh/build --parallel "${BUILD_JOBS}" && \
     ctest --test-dir /lvh/build --output-on-failure --no-tests=error -E "${LVH_DEVICE_TESTS}" && \
     mkdir -p /stamp && \
     echo "libvirtualhid $(cat /meta/lvh-commit) : ctest OK (exclusions LVH_DEVICE_TESTS)" > /stamp/lvh-tests.txt
@@ -141,6 +145,7 @@ RUN cmake -S /lvh -B /lvh/build -G Ninja \
 # sunshine et la web UI sont compilées ici.
 FROM src AS build
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+ARG BUILD_JOBS
 COPY overlay /overlay
 RUN set -e; \
     tag=$(cat /meta/sunshine-tag); ver="${tag#v}"; \
@@ -154,7 +159,7 @@ RUN set -e; \
       -D SUNSHINE_PUBLISHER_NAME=LizardByte -D SUNSHINE_PUBLISHER_WEBSITE=https://app.lizardbyte.dev \
       -D SUNSHINE_PUBLISHER_ISSUE_URL=https://app.lizardbyte.dev/support \
       -D CPM_libvirtualhid_SOURCE=/lvh; \
-    cmake --build /build --target sunshine web-ui -j "$(nproc)"; \
+    cmake --build /build --target sunshine web-ui -j "${BUILD_JOBS}"; \
     DESTDIR=/root-install cmake --install /build >/dev/null; \
     [ -f /root-install/usr/share/sunshine/web/index.html ] || { echo "FATAL: web UI absente de l'installation Sunshine ${tag}"; exit 1; }; \
     install -Dm755 -s /build/sunshine /pkg/usr/bin/sunshine; \
@@ -179,11 +184,12 @@ RUN set -e; \
 FROM build AS unit
 SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 ARG SUNSHINE_TEST_FILTER
+ARG BUILD_JOBS
 RUN --mount=type=cache,id=pacman-unit,target=/var/cache/pacman/pkg \
     pacman -S --needed --noconfirm --noprogressbar clang
 RUN set -e; \
     export CC=gcc CXX=g++ CUDA_PATH=/opt/cuda PATH="/opt/cuda/bin:$PATH" NVCC_CCBIN=/usr/bin/g++; \
-    cmake --build /build --target test_sunshine -j "$(nproc)"; \
+    cmake --build /build --target test_sunshine -j "${BUILD_JOBS}"; \
     mkdir -p /stamp /out; \
     (cd /build/tests && ./test_sunshine --gtest_filter="${SUNSHINE_TEST_FILTER}" --gtest_brief=1) | tee /out/unit-tests.txt; \
     echo "tests unitaires Sunshine OK (${SUNSHINE_TEST_FILTER})" > /stamp/unit-tests.txt; \
