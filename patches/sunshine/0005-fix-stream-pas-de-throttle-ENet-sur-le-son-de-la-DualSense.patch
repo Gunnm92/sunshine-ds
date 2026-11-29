@@ -1,0 +1,27 @@
+From: Gunnm92 <gunnm44@gmail.com>
+Subject: [PATCH] fix(stream): pas de throttle ENet sur le son de la DualSense
+
+ENet jette au hasard les paquets non fiables dès que son « packet
+throttle » descend sous la pleine échelle, ce qui arrive chaque fois que
+le RTT dépasse sa moyenne. Les blocs haptiques (0x5601) et haut-parleur
+(0x5602) partent en non fiable : mesuré le 29/11, 8 salves sur 60
+seulement arrivaient au client ds5-low-latency, alors que la voie RTP (hors
+ENet) les livrait toutes. Sans décélération, le throttle reste à pleine
+échelle (la bande passante de l'hôte n'est pas limitée) : seules restent
+les vraies pertes du réseau.
+
+diff --git a/src/stream.cpp b/src/stream.cpp
+index ad1252d..31368ae 100644
+--- a/src/stream.cpp
++++ b/src/stream.cpp
+@@ -794,6 +794,10 @@ namespace stream {
+           break;
+         case ENET_EVENT_TYPE_CONNECT:
+           BOOST_LOG(info) << "CLIENT CONNECTED"sv;
++          // ENet drops unreliable packets at random once its packet throttle falls below full scale, which
++          // happens whenever the RTT rises above its running mean. DualSense PCM (0x5601, 0x5602) is unreliable:
++          // without deceleration the throttle stays at full scale and only real network loss remains (sunshine-ds).
++          enet_peer_throttle_configure(event.peer, ENET_PEER_PACKET_THROTTLE_INTERVAL, ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
+           break;
+         case ENET_EVENT_TYPE_DISCONNECT:
+           BOOST_LOG(info) << "CLIENT DISCONNECTED"sv;
