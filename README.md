@@ -12,7 +12,7 @@ Le backend USB/IP vient de [ds5-usbip](https://github.com/Gunnm92/ds5-usbip)
 [Sunshine](https://github.com/LizardByte/Sunshine) avec cette version, et
 publie le résultat en release.
 
-Côté Sunshine, trois correctifs sont appliqués au tag (`patches/sunshine/`) :
+Côté Sunshine, les correctifs de `patches/sunshine/` sont appliqués au tag :
 
 - `0001` : destination des haptiques automatique (adresse IPv4 du client
   Moonlight, `dualsense::haptics_destination`) et emplacement des fichiers de
@@ -22,9 +22,19 @@ Côté Sunshine, trois correctifs sont appliqués au tag (`patches/sunshine/`) :
   créée avant le paquet d'arrivée de Moonlight (type inconnu → Xbox) ou
   gardée d'une connexion précédente restait une Xbox pour un client DualSense,
   sur plusieurs reconnexions. À proposer en amont.
+- `0004` à `0008` : son de la DualSense (haptiques et haut-parleur) dans la
+  session Moonlight, sans throttle ENet, sans envoi des silences, choix de la
+  voie (Moonlight ou RTP) sur la page DualSense ;
+- `0009` : capture KMS au changement d'image. La capture garde une grille d'une
+  image du flux, mais prend chaque nouvelle image dès qu'elle apparaît sur le
+  plan capturé (relecture du framebuffer toutes les 0,5 ms ; nvidia-drm refuse
+  l'attente de vblank à un client non maître). Mesuré le 01/12 (flux 100 i/s,
+  jeu à 33-60 i/s) : image capturée ~0,25 ms après son affichage au lieu de
+  3,8-5,5 ms. `SUNSHINE_KMS_PACING=timer` revient au minuteur d'origine ;
+  statistiques toutes les 10 s dans le journal (`KMS flip pacing`).
 
 Chaque correctif apporte ses tests unitaires (`tests/unit/test_dualsense_settings.cpp`,
-`tests/unit/test_input.cpp`), lancés par l'étape `unit` du build.
+`tests/unit/test_input.cpp`, `tests/unit/platform/linux/test_kms_flip_pacing.cpp`…), lancés par l'étape `unit` du build.
 
 ## Contenu d'une release
 

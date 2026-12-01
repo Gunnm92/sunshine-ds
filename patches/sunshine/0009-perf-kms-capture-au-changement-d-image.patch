@@ -1,0 +1,539 @@
+From: Gunnm92 <gunnm44@gmail.com>
+Subject: [PATCH] perf(kms): capture au changement d'image (flip pacing)
+
+La capture KMS reste sur une grille d'un tick par image du flux, mais dans
+chaque tick elle prend l'image à la première relecture (toutes les 0,5 ms)
+qui voit un nouveau framebuffer sur le plan capturé pendant la dernière
+période d'affichage avant le tick (entre 1/8 et 1 image du flux).
+Une nouvelle image est ainsi capturée moins de 0,5 ms après son
+affichage au lieu d'attendre le tick suivant. Sans changement, capture au tick comme avant.
+nvidia-drm refuse l'attente de vblank à un client non maître (EOPNOTSUPP),
+d'où la relecture. SUNSHINE_KMS_PACING=timer revient au comportement
+d'origine. Statistiques toutes les 10 s dans le journal.
+
+diff --git a/src/platform/linux/kms_flip_pacing.h b/src/platform/linux/kms_flip_pacing.h
+new file mode 100644
+index 0000000..232d9a6
+--- /dev/null
++++ b/src/platform/linux/kms_flip_pacing.h
+@@ -0,0 +1,202 @@
++/**
++ * @file src/platform/linux/kms_flip_pacing.h
++ * @brief Declarations for pacing KMS capture by framebuffer flips of the captured plane.
++ */
++#pragma once
++
++// standard includes
++#include <algorithm>
++#include <chrono>
++#include <cstdint>
++#include <optional>
++#include <string_view>
++
++namespace platf::kms {
++  /**
++   * @brief How KMS capture decides when to grab the next frame.
++   */
++  enum class pacing_mode_e {
++    timer,  ///< Capture on a fixed timer only.
++    flip,  ///< Capture as soon as the captured plane shows a new framebuffer, falling back to the timer.
++  };
++
++  /**
++   * @brief Parse the value of the SUNSHINE_KMS_PACING environment variable.
++   *
++   * @param value The variable's value, or nullptr when it is unset.
++   * @return timer for exactly "timer"; flip for nullptr, an empty string, or anything else.
++   */
++  inline pacing_mode_e pacing_mode_from_env(const char *value) {
++    if (value && std::string_view {value} == "timer") {
++      return pacing_mode_e::timer;
++    }
++    return pacing_mode_e::flip;
++  }
++
++  /**
++   * @brief Why a frame was captured.
++   */
++  enum class capture_reason_e {
++    flip,  ///< A new framebuffer appeared on the captured plane.
++    timer,  ///< The timer deadline was reached without a new framebuffer.
++  };
++
++  /**
++   * @brief Counters describing how flip pacing has behaved.
++   */
++  struct flip_pacing_stats_t {
++    std::uint64_t flip_captures = 0;  ///< Captures taken right after a new framebuffer appeared.
++    std::uint64_t timer_captures = 0;  ///< Captures taken at the timer tick.
++    std::chrono::nanoseconds age_total {};  ///< Sum over all captures of (capture time - time the captured framebuffer appeared).
++    std::uint64_t flip_intervals = 0;  ///< Number of intervals measured between framebuffer changes.
++    std::chrono::nanoseconds flip_interval_total {};  ///< Sum of those intervals.
++    std::uint64_t new_frames = 0;  ///< New framebuffers that were captured.
++    std::chrono::nanoseconds new_frame_delay_total {};  ///< Sum over new frames of (first capture time - time it appeared).
++    std::chrono::nanoseconds timer_delay_total {};  ///< Sum over new frames of (next tick - time it appeared): the delay of timer pacing.
++  };
++
++  /**
++   * @brief Paces frame capture by the framebuffer flips of a plane, on a fixed grid of ticks.
++   *
++   * Captures stay on a grid of one tick per stream frame, so the capture rate is the stream rate.
++   * Within each tick, the frame is captured at the first poll that sees a new framebuffer during the
++   * last flip interval before the tick (at least 1/8 of a stream frame, at most a whole one), so the
++   * captured image is at most one poll old. Without a new framebuffer, the frame is captured at the
++   * tick, as timer pacing would do.
++   */
++  class flip_pacer_t {
++  public:
++    using clock_t = std::chrono::steady_clock;  ///< Clock used for pacing.
++
++    /**
++     * @brief Construct a flip pacer.
++     *
++     * @param delay Interval between ticks (one stream frame).
++     * @param poll How often the framebuffer is polled.
++     */
++    explicit flip_pacer_t(std::chrono::nanoseconds delay, std::chrono::nanoseconds poll = std::chrono::microseconds {500}):
++        delay_ {delay},
++        poll_ {poll} {
++    }
++
++    /**
++     * @brief Block until the next frame should be captured.
++     *
++     * @param read_fb Callable returning the current framebuffer ID of the captured plane (0 when none).
++     * @param now Callable returning the current time.
++     * @param sleep_until Callable sleeping until the given time point.
++     * @return The reason the frame should be captured now.
++     */
++    template<class ReadFb, class Now, class SleepUntil>
++    capture_reason_e wait(ReadFb &&read_fb, Now &&now, SleepUntil &&sleep_until) {
++      if (!next_tick_) {
++        const auto fb = read_fb();
++        const auto t = now();
++        last_fb_ = fb;
++        change_time_ = t;
++        next_tick_ = t + delay_;
++        stats_.timer_captures++;
++        return capture_reason_e::timer;
++      }
++
++      while (true) {
++        const auto t = now();
++        const bool changed = observe(read_fb(), t);
++        if (changed && t >= *next_tick_ - window()) {
++          return captured(capture_reason_e::flip, t);
++        }
++        if (t >= *next_tick_) {
++          return captured(capture_reason_e::timer, t);
++        }
++        sleep_until(std::min(t + poll_, *next_tick_));
++      }
++    }
++
++    /**
++     * @brief Length of the capture window before each tick.
++     *
++     * @return The estimated flip interval, bounded to [delay/8, delay].
++     */
++    std::chrono::nanoseconds window() const {
++      return std::clamp(flip_interval_, delay_ / 8, delay_);
++    }
++
++    /**
++     * @brief Get the counters collected since construction or the last reset.
++     *
++     * @return The current statistics.
++     */
++    const flip_pacing_stats_t &stats() const {
++      return stats_;
++    }
++
++    /**
++     * @brief Reset all counters to zero.
++     */
++    void reset_stats() {
++      stats_ = {};
++    }
++
++  private:
++    /**
++     * @brief Record the framebuffer seen at a poll.
++     *
++     * @param fb Framebuffer ID read from the plane (0 when none).
++     * @param t Time of the poll.
++     * @return Whether a new framebuffer appeared at this poll.
++     */
++    bool observe(std::uint32_t fb, clock_t::time_point t) {
++      if (fb == 0 || fb == last_fb_) {
++        return false;
++      }
++      const auto interval = t - change_time_;
++      if (interval < idle_interval) {
++        // Moving average over ~8 flips; idle gaps would skew the window.
++        flip_interval_ = flip_interval_ == std::chrono::nanoseconds::zero() ? interval : flip_interval_ + (interval - flip_interval_) / 8;
++        stats_.flip_intervals++;
++        stats_.flip_interval_total += interval;
++      }
++      last_fb_ = fb;
++      change_time_ = t;
++      pending_ = true;
++      pending_timer_delay_ = *next_tick_ - t;
++      return true;
++    }
++
++    /**
++     * @brief Account for a capture and advance the grid.
++     *
++     * @param reason Why the frame is captured.
++     * @param t Capture time.
++     * @return reason.
++     */
++    capture_reason_e captured(capture_reason_e reason, clock_t::time_point t) {
++      (reason == capture_reason_e::flip ? stats_.flip_captures : stats_.timer_captures)++;
++      stats_.age_total += t - change_time_;
++      if (pending_) {
++        stats_.new_frames++;
++        stats_.new_frame_delay_total += t - change_time_;
++        stats_.timer_delay_total += pending_timer_delay_;
++        pending_ = false;
++      }
++      *next_tick_ += delay_;
++      if (*next_tick_ <= t) {
++        // The capture thread fell behind: restart the grid from now.
++        next_tick_ = t + delay_;
++      }
++      return reason;
++    }
++
++    static constexpr std::chrono::nanoseconds idle_interval = std::chrono::milliseconds {250};  ///< Longer gaps between flips are idle time, not a frame interval.
++
++    std::chrono::nanoseconds delay_;  ///< Interval between ticks.
++    std::chrono::nanoseconds poll_;  ///< Polling interval.
++    std::optional<clock_t::time_point> next_tick_;  ///< Next tick of the capture grid.
++    std::uint32_t last_fb_ = 0;  ///< Framebuffer ID seen last.
++    clock_t::time_point change_time_ {};  ///< When the framebuffer last changed.
++    std::chrono::nanoseconds flip_interval_ {};  ///< Moving average of the interval between framebuffer changes.
++    bool pending_ = false;  ///< The framebuffer shown now has not been captured yet.
++    std::chrono::nanoseconds pending_timer_delay_ {};  ///< For that framebuffer, time from its appearance to the next tick.
++    flip_pacing_stats_t stats_;  ///< Counters.
++  };
++}  // namespace platf::kms
+diff --git a/src/platform/linux/kmsgrab.cpp b/src/platform/linux/kmsgrab.cpp
+index 4119755..46a13fd 100644
+--- a/src/platform/linux/kmsgrab.cpp
++++ b/src/platform/linux/kmsgrab.cpp
+@@ -4,6 +4,7 @@
+  */
+ // standard includes
+ #include <array>
++#include <cstdlib>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <filesystem>
+@@ -26,6 +27,7 @@
+ #include "cuda.h"
+ #include "graphics.h"
+ #include "kms_display.h"
++#include "kms_flip_pacing.h"
+ #include "kms_plane.h"
+ #include "src/config.h"
+ #include "src/logging.h"
+@@ -1100,6 +1102,12 @@ namespace platf {
+        */
+       int init(const std::string &display_name, const ::video::config_t &config, const display_enumeration_t &enumeration) {
+         delay = ::video::capture_frame_interval(config);
++        pacing_mode = kms::pacing_mode_from_env(std::getenv("SUNSHINE_KMS_PACING"));
++        flip_pacer.reset();
++        if (pacing_mode == kms::pacing_mode_e::flip) {
++          flip_pacer.emplace(delay);
++        }
++        BOOST_LOG(info) << "KMS capture pacing: "sv << (pacing_mode == kms::pacing_mode_e::flip ? "flip (new framebuffer polled every 0.5 ms)"sv : "timer"sv);
+ 
+         const auto index = enumeration.display_index(display_name);
+         if (!index.has_value()) {
+@@ -1597,6 +1605,10 @@ namespace platf {
+ 
+       kms::empty_plane_timer_t empty_plane_timer {250ms};  ///< Reinitializes capture once the captured plane stays empty.
+ 
++      kms::pacing_mode_e pacing_mode = kms::pacing_mode_e::flip;  ///< SUNSHINE_KMS_PACING: flip (default) or timer.
++      std::optional<kms::flip_pacer_t> flip_pacer;  ///< Flip pacing state (flip mode only).
++      std::chrono::steady_clock::time_point flip_stats_logged {};  ///< When flip pacing statistics were last logged.
++
+       int plane_id;  ///< Plane ID.
+       int crtc_id;  ///< Crtc ID.
+       int crtc_index;  ///< Crtc index.
+@@ -1608,6 +1620,56 @@ namespace platf {
+       cursor_t captured_cursor {};  ///< Captured cursor.
+ 
+       card_t card;  ///< Card.
++
++    protected:
++      /**
++       * @brief Wait for the next capture: timer pacing, or flip pacing (new framebuffer on the captured plane).
++       *
++       * @param next_frame Next timer deadline, used by timer pacing.
++       */
++      void pace_next_capture(std::chrono::steady_clock::time_point &next_frame) {
++        if (!flip_pacer) {
++          platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
++          return;
++        }
++        flip_pacer->wait(
++          [this]() -> std::uint32_t {
++            plane_t plane {drmModeGetPlane(card.fd.el, plane_id)};
++            return plane ? plane->fb_id : 0;
++          },
++          [] { return std::chrono::steady_clock::now(); },
++          [](std::chrono::steady_clock::time_point tp) { std::this_thread::sleep_until(tp); }
++        );
++        log_flip_pacing_stats();
++      }
++
++      /**
++       * @brief Log flip pacing statistics every 10 seconds, then reset them.
++       */
++      void log_flip_pacing_stats() {
++        const auto now = std::chrono::steady_clock::now();
++        if (flip_stats_logged == std::chrono::steady_clock::time_point {}) {
++          flip_stats_logged = now;
++          return;
++        }
++        if (now - flip_stats_logged < 10s) {
++          return;
++        }
++        const auto &stats = flip_pacer->stats();
++        const auto to_ms = [](std::chrono::nanoseconds ns) {
++          return std::chrono::duration<double, std::milli>(ns).count();
++        };
++        const auto frames = stats.new_frames;
++        const auto delay_avg = frames ? to_ms(stats.new_frame_delay_total) / static_cast<double>(frames) : 0.0;
++        const auto timer_avg = frames ? to_ms(stats.timer_delay_total) / static_cast<double>(frames) : 0.0;
++        const auto interval_avg = stats.flip_intervals ? to_ms(stats.flip_interval_total) / static_cast<double>(stats.flip_intervals) : 0.0;
++        BOOST_LOG(info) << std::format(
++          "KMS flip pacing (10 s): {} flip / {} timer captures; {} new frames captured {:.2f} ms after they appeared (timer pacing: {:.2f} ms); flip interval {:.2f} ms",
++          stats.flip_captures, stats.timer_captures, frames, delay_avg, timer_avg, interval_avg
++        );
++        flip_pacer->reset_stats();
++        flip_stats_logged = now;
++      }
+     };
+ 
+     /**
+@@ -1679,7 +1741,7 @@ namespace platf {
+         sleep_overshoot_logger.reset();
+ 
+         while (true) {
+-          platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
++          pace_next_capture(next_frame);
+ 
+           std::shared_ptr<platf::img_t> img_out;
+           auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
+@@ -1955,7 +2017,7 @@ namespace platf {
+         sleep_overshoot_logger.reset();
+ 
+         while (true) {
+-          platf::handle_pacing(next_frame, delay, sleep_overshoot_logger);
++          pace_next_capture(next_frame);
+ 
+           std::shared_ptr<platf::img_t> img_out;
+           auto status = snapshot(pull_free_image_cb, img_out, 1000ms, *cursor);
+diff --git a/tests/unit/platform/linux/test_kms_flip_pacing.cpp b/tests/unit/platform/linux/test_kms_flip_pacing.cpp
+new file mode 100644
+index 0000000..9594d75
+--- /dev/null
++++ b/tests/unit/platform/linux/test_kms_flip_pacing.cpp
+@@ -0,0 +1,193 @@
++/**
++ * @file tests/unit/platform/linux/test_kms_flip_pacing.cpp
++ * @brief Tests for pacing KMS capture by framebuffer flips of the captured plane.
++ */
++
++#ifdef __linux__
++
++  // test includes
++  #include "../../../tests_common.h"
++
++  // standard includes
++  #include <algorithm>
++  #include <chrono>
++  #include <cstdint>
++  #include <functional>
++  #include <vector>
++
++  // local includes
++  #include "src/platform/linux/kms_flip_pacing.h"
++
++using namespace std::literals;
++
++namespace {
++  using time_point = std::chrono::steady_clock::time_point;
++
++  const auto start = time_point {} + 1h;  ///< An arbitrary starting time.
++
++  /**
++   * @brief Fake clock and framebuffer source driving a flip pacer.
++   *
++   * Sleeping jumps the clock forward. The framebuffer ID is a function of time.
++   */
++  struct fake_env_t {
++    time_point t = start;  ///< Current fake time.
++    std::vector<time_point> sleeps;  ///< Targets of all sleeps.
++    std::function<std::uint32_t(time_point)> fb_at = [](time_point) {
++      return 1u;
++    };  ///< Framebuffer ID shown by the plane at a given time.
++
++    /**
++     * @brief Run one wait of the pacer against the fake clock.
++     *
++     * @param pacer The pacer under test.
++     * @return The reason returned by the pacer.
++     */
++    platf::kms::capture_reason_e wait(platf::kms::flip_pacer_t &pacer) {
++      return pacer.wait(
++        [this] { return fb_at(t); },
++        [this] { return t; },
++        [this](time_point target) {
++          sleeps.push_back(target);
++          t = std::max(t, target);
++        }
++      );
++    }
++  };
++}  // namespace
++
++using platf::kms::capture_reason_e;
++using platf::kms::flip_pacer_t;
++
++TEST(KmsFlipPacerTest, PacingModeFromEnv) {
++  using platf::kms::pacing_mode_e;
++  EXPECT_EQ(platf::kms::pacing_mode_from_env("timer"), pacing_mode_e::timer);
++  EXPECT_EQ(platf::kms::pacing_mode_from_env(nullptr), pacing_mode_e::flip);
++  EXPECT_EQ(platf::kms::pacing_mode_from_env(""), pacing_mode_e::flip);
++  EXPECT_EQ(platf::kms::pacing_mode_from_env("flip"), pacing_mode_e::flip);
++  EXPECT_EQ(platf::kms::pacing_mode_from_env("TIMER"), pacing_mode_e::flip);
++}
++
++TEST(KmsFlipPacerTest, FirstCallCapturesImmediately) {
++  fake_env_t env;
++  flip_pacer_t pacer {8ms};
++  EXPECT_EQ(env.wait(pacer), capture_reason_e::timer);
++  EXPECT_EQ(env.t, start);
++  EXPECT_TRUE(env.sleeps.empty());
++}
++
++TEST(KmsFlipPacerTest, StaticImageFollowsTheGrid) {
++  fake_env_t env;
++  flip_pacer_t pacer {8ms};
++  env.wait(pacer);
++  EXPECT_EQ(env.wait(pacer), capture_reason_e::timer);
++  EXPECT_EQ(env.t, start + 8ms);
++  EXPECT_EQ(env.wait(pacer), capture_reason_e::timer);
++  EXPECT_EQ(env.t, start + 16ms);
++}
++
++TEST(KmsFlipPacerTest, EarlyFlipWaitsForAFreshOneInTheWindow) {
++  // 30 fps stream, 60 Hz display: flips at 5, 21.7, 38.3… ms.
++  fake_env_t env;
++  const auto period = std::chrono::nanoseconds {16'666'667};
++  env.fb_at = [&](time_point t) {
++    if (t < start + 5ms) {
++      return 1u;
++    }
++    return 2u + static_cast<std::uint32_t>((t - start - 5ms) / period);
++  };
++  flip_pacer_t pacer {std::chrono::nanoseconds {33'333'333}};
++  env.wait(pacer);
++  for (int i = 0; i < 30; ++i) {
++    env.wait(pacer);
++  }
++  // Once the flip interval is learned, every capture lands within one poll of a flip.
++  pacer.reset_stats();
++  for (int k = 0; k < 60; ++k) {
++    EXPECT_EQ(env.wait(pacer), capture_reason_e::flip);
++    const auto since_flip = (env.t - start - 5ms) % period;
++    EXPECT_LE(since_flip, 500us);
++  }
++  EXPECT_LE(pacer.stats().age_total, 60 * 500us);
++}
++
++TEST(KmsFlipPacerTest, AverageRateIsTheStreamRate) {
++  fake_env_t env;
++  env.fb_at = [](time_point t) {
++    return 1u + static_cast<std::uint32_t>((t - start) / 3ms);
++  };
++  flip_pacer_t pacer {std::chrono::nanoseconds {16'666'667}};
++  env.wait(pacer);
++  for (int k = 0; k < 600; ++k) {
++    env.wait(pacer);
++  }
++  // 600 captures after the first one take 600 ticks, within one tick.
++  EXPECT_GE(env.t - start, 599 * std::chrono::nanoseconds {16'666'667});
++  EXPECT_LE(env.t - start, 600 * std::chrono::nanoseconds {16'666'667});
++}
++
++TEST(KmsFlipPacerTest, FlipOutsideTheWindowFallsBackToTheTick) {
++  fake_env_t env;
++  env.fb_at = [](time_point t) {
++    return t < start + 2ms ? 1u : 2u;
++  };
++  flip_pacer_t pacer {8ms};
++  env.wait(pacer);
++  EXPECT_EQ(env.wait(pacer), capture_reason_e::timer);
++  EXPECT_EQ(env.t, start + 8ms);
++  EXPECT_EQ(pacer.stats().age_total, 6ms);
++}
++
++TEST(KmsFlipPacerTest, FbZeroIgnored) {
++  fake_env_t env;
++  env.fb_at = [](time_point t) {
++    return t < start + 7500us ? 1u : 0u;
++  };
++  flip_pacer_t pacer {8ms};
++  env.wait(pacer);
++  EXPECT_EQ(env.wait(pacer), capture_reason_e::timer);
++  EXPECT_EQ(env.t, start + 8ms);
++}
++
++TEST(KmsFlipPacerTest, SlowerContentIsCapturedAsSoonAsItAppears) {
++  // 100 fps stream, game at ~58 fps: every new frame is captured within one poll.
++  fake_env_t env;
++  const auto period = 17ms;
++  env.fb_at = [&](time_point t) {
++    return 1u + static_cast<std::uint32_t>((t - start + 3ms) / period);
++  };
++  flip_pacer_t pacer {10ms};
++  env.wait(pacer);
++  for (int k = 0; k < 50; ++k) {
++    env.wait(pacer);
++  }
++  pacer.reset_stats();
++  for (int k = 0; k < 200; ++k) {
++    env.wait(pacer);
++  }
++  const auto &stats = pacer.stats();
++  ASSERT_GT(stats.new_frames, 100u);
++  EXPECT_LE(stats.new_frame_delay_total / static_cast<long>(stats.new_frames), 500us);
++  EXPECT_GE(stats.timer_delay_total / static_cast<long>(stats.new_frames), 3ms);
++}
++
++TEST(KmsFlipPacerTest, StatsAndReset) {
++  fake_env_t env;
++  env.fb_at = [](time_point t) {
++    return 1u + static_cast<std::uint32_t>((t - start) / 4ms);
++  };
++  flip_pacer_t pacer {8ms};
++  env.wait(pacer);
++  for (int k = 0; k < 10; ++k) {
++    env.wait(pacer);
++  }
++  const auto &stats = pacer.stats();
++  EXPECT_EQ(stats.flip_captures + stats.timer_captures, 11u);
++  EXPECT_GT(stats.flip_intervals, 0u);
++  EXPECT_EQ(stats.flip_interval_total / static_cast<long>(stats.flip_intervals), 4ms);
++  pacer.reset_stats();
++  EXPECT_EQ(pacer.stats().flip_captures, 0u);
++  EXPECT_EQ(pacer.stats().age_total, 0ns);
++}
++
++#endif
